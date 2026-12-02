@@ -657,7 +657,7 @@ export class HumanAuth {
     const a = this.sessionAccount(req);
     const meant = url.searchParams.get('sub');
     if (a && meant && a.sub !== meant) return redirect(res, `${signIn}&switch=1`);
-    if (!a || a.discord) return redirect(res, signIn);
+    if (!a || a.discord || a.sub.startsWith('human:discord:')) return redirect(res, signIn);
     const audienceName = this.d.audiences.get()[audience]?.name;
     securePage(res, 200, (nonce) =>
       discordConnectPage({ ...this.at(), name: displayName(a), audience, ...(audienceName ? { audienceName } : {}), other: `${signIn}&switch=1`, nonce }),
@@ -670,7 +670,7 @@ export class HumanAuth {
     if (!this.discordOn || !this.audienceRedirect(audience)) return json(res, 400, { error: 'nothing to connect here' });
     const a = this.sessionAccount(req);
     if (!a) return json(res, 401, { error: 'that sign-in has ended — sign in again' });
-    if (a.discord) return json(res, 400, { error: 'this account already has Discord connected' });
+    if (a.discord || a.sub.startsWith('human:discord:')) return json(res, 400, { error: 'this account already has Discord connected' });
     const nonce = randomBytes(24).toString('base64url');
     const state = this.newState({ intent: 'link', provider: 'discord', sub: a.sub, nonce, audience, exp: Date.now() + STATE_TTL_MS });
     res.setHeader('set-cookie', this.linkCookie(nonce, STATE_TTL_MS / 1000, '/oauth/callback'));
@@ -729,7 +729,8 @@ export class HumanAuth {
       console.error(`[hn] account: ${acct.sub} linked discord:${user.id} (${discordName})`);
       // Back to where the link was asked for: the account page, or the service whose page had the button.
       const out = this.issue(st.audience, { sub: acct.sub, name: displayName(acct), grant: this.storedGrant(acct), account: acct }, 'oauth');
-      return out.ok ? redirect(res, out.redirect) : html(res, out.status, page('no access', `<p>${esc(out.error)}</p>`));
+      if (out.ok) return redirect(res, out.redirect);
+      return html(res, out.status, page('no access', `<p>Discord is connected to your account now, but the account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}).</p>${ACCOUNT_HINT}`));
     }
 
     let acct = this.d.accounts.byDiscord(user.id);
@@ -761,7 +762,9 @@ export class HumanAuth {
     const why = this.d.roles.get().guildId
       ? `your Discord account
 doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '' : ' (you are not in the guild)'}. If you were given an access code, enter it on the sign-in page; otherwise ask an operator for access.`
-      : `this Discord account isn't connected to an account here that can open <b>${esc(st.audience)}</b>. Sign in the way you usually do, then connect Discord from there. If you were given an access code, enter it on the sign-in page.`;
+      : acct
+        ? `you’re signed in, but this account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}). Ask an operator for access, then try again.`
+        : `this Discord account isn't connected to an account here. Sign in the way you usually do, then connect Discord from there. If you were given an access code, enter it on the sign-in page.`;
     return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — ${why}</p>${acct ? ACCOUNT_HINT : ''}${this.openHint(st.audience)}`));
   }
 

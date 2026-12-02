@@ -8,6 +8,8 @@
  *    screen.
  *  - no bot token: OAuth asks `identify guilds.members.read` and reads
  *    GET /users/@me/guilds/<id>/member with the user's own token.
+ *  - no guild in roles.json: no roles are read at all. OAuth asks only
+ *    `identify`, and `member` is null whatever the person belongs to.
  *
  * Either way the user's Discord token is used once and discarded — never
  * stored.

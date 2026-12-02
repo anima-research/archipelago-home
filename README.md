@@ -69,8 +69,8 @@ keeps their `human:discord:` sub), turn TOTP on (QR + ten single-use recovery co
 remove passkeys, link Discord to a local account, link or unlink Google. The page's credential is its own login token,
 so it is always a recent sign-in.
 
-A service can put its own "Connect Discord" button on its page: a link to
-`/login/discord/link?audience=<the service>` (optionally `&sub=` the account it means, and `&email=`
+A service can put its own "Connect Discord" button on its page: a link to this node's
+`https://<HN_DOMAIN>/login/discord/link?audience=<the service>` (optionally `&sub=` the account it means, and `&email=`
 to fill the sign-in form). The node shows a page naming the account that browser is signed in as here
 (its session); the button there links Discord to it and returns the person to the service signed in.
 With no session, with Discord linked already, or with a session for another account than `sub`, it

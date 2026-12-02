@@ -106,7 +106,9 @@ test('from a service: the page names the account, its button links Discord to it
   const login = await get('/login?audience=tickets&via=discord');
   const again = await get(`/oauth/callback?state=${new URL(login.location!).searchParams.get('state')}&code=x`);
   assert.equal(again.status, 302);
-  assert.match(again.location!, /^https:\/\/tickets\.test\/signin#token=/);
+  const v2 = verifyToken(/#token=(.+)$/.exec(again.location!)![1]!, { issuerId: node.issuer.id, iss: 'id.test', aud: 'tickets' });
+  assert.ok(v2.ok);
+  assert.equal(v2.payload.sub, 'human:local:ada');
 });
 
 test('from a service: the link has to finish in the browser that started it', async () => {
@@ -146,6 +148,18 @@ test('a Discord account no account here knows is told how to connect it, not abo
   assert.equal(cb.status, 403);
   assert.match(cb.text, /isn(’|')t connected to an account here/);
   assert.doesNotMatch(cb.text, /role|guild/);
+});
+
+test('an account with Discord connected that lacks a service is told that, not to connect Discord', async () => {
+  // Ada signs in with Discord at a service her account can't open
+  discordUser = { id: '501', username: 'ada_dc', global_name: 'Ada on Discord' };
+  node.accounts.update('human:local:ada', (a) => ({ ...a, scopes: [] }));
+  const login = await get('/login?audience=tickets&via=discord');
+  const cb = await get(`/oauth/callback?state=${new URL(login.location!).searchParams.get('state')}&code=x`);
+  assert.equal(cb.status, 403);
+  assert.match(cb.text, /signed in, but this account doesn’t have access/);
+  assert.doesNotMatch(cb.text, /connect Discord/);
+  node.accounts.update('human:local:ada', (a) => ({ ...a, scopes: ['members:member'] }));
 });
 
 test('the ticket site reads its holder\'s Discord identity', async () => {
