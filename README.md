@@ -70,9 +70,11 @@ remove passkeys, link Discord to a local account, link or unlink Google. The pag
 so it is always a recent sign-in.
 
 A service can put its own "Connect Discord" button on its page: a link to
-`/login/discord/link?audience=<the service>`. The node links Discord to the account that browser is
-signed in as here (its session), then returns the person to the service signed in. With no session,
-or with Discord linked already, it is that service's ordinary sign-in.
+`/login/discord/link?audience=<the service>` (optionally `&sub=` the account it means, and `&email=`
+to fill the sign-in form). The node shows a page naming the account that browser is signed in as here
+(its session); the button there links Discord to it and returns the person to the service signed in.
+With no session, with Discord linked already, or with a session for another account than `sub`, it
+is that service's ordinary sign-in.
 
 Accounts for people without Discord come from the operator — there is no open sign-up. Run
 `hn user` as the service user (`sudo -u hn …` on the identity box; it refuses to run as root,

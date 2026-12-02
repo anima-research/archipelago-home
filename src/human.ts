@@ -4,9 +4,9 @@
  *
  *   GET  /login?audience=…        chooser: Discord · Google · username+password · passkey
  *   GET  /login/discord?state=…   → Discord OAuth (`?via=discord` on /login skips the chooser)
- *   GET  /login/discord/link?audience=…  a service's "Connect Discord": links Discord to the
- *                                 account signed in here (the session), then returns to that
- *                                 service signed in
+ *   GET  /login/discord/link?audience=…  a service's "Connect Discord": a page naming the account
+ *                                 signed in here (the session); its button (POST, {audience})
+ *                                 links Discord to it and returns to that service signed in
  *   GET  /oauth/callback          Discord's return leg (also: linking Discord to an account)
  *   GET  /login/google?state=…    → Google OIDC (`?via=google` skips the chooser)
  *   GET  /oauth/google/callback   Google's return leg (also: linking Google; claiming an invite)
@@ -92,7 +92,7 @@ import { qrSvg } from './qr.js';
 import { clientDataChallenge, COSE_ALGS, verifyAssertion, verifyRegistration, type RelyingParty } from './webauthn.js';
 import { esc, html, json, page, readJson, redirect, securePage } from './http.js';
 import { consoleRequiredScopes, type InvitePolicy } from './policy.js';
-import { accountPage, loginPage, setupPage, type PageSite } from './pages.js';
+import { accountPage, discordConnectPage, loginPage, setupPage, type PageSite } from './pages.js';
 import type { SiteInfo } from './site.js';
 import { SESSION_COOKIE, type SessionStore } from './sessions.js';
 
@@ -384,6 +384,7 @@ export class HumanAuth {
     '/login/email/begin': (_q, res, b, ip) => this.emailLoginBegin(res, b, ip),
     '/login/email/finish': (_q, res, b, ip) => this.emailLoginFinish(res, b, ip),
     '/login/session': (q, res, b) => this.loginSession(q, res, b),
+    '/login/discord/link': (q, res, b) => this.discordLinkStart(q, res, b),
     '/account/signout': (q, res) => this.signOut(q, res),
     '/account/email/begin': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkBegin(res, t, b, ip)),
     '/account/email/finish': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkFinish(res, t, b, ip)),
@@ -637,10 +638,13 @@ export class HumanAuth {
   }
 
   /**
-   * "Connect Discord" pressed on a service's own page (GET /login/discord/link?audience=…):
-   * Discord is linked to the account this browser is signed in as here, and the person
-   * returns to that service signed in. Bound to this browser like the account page's link.
-   * With no session here, or nothing to link, it is that service's ordinary sign-in.
+   * "Connect Discord" pressed on a service's own page (GET /login/discord/link?audience=…[&sub=…&email=…]).
+   * This page asks first, naming the account this browser is signed in as here: linking is what lets
+   * a Discord account sign in as it, so it is never started by a link alone. The button (POST, below)
+   * starts the round trip; after it the person returns to that service signed in.
+   * With no session here, or Discord connected already, it is that service's ordinary sign-in; and when
+   * the service says whose account it means (`sub`) and the session is someone else's, a sign-in as
+   * another account.
    */
   private discordLinkFor(req: IncomingMessage, url: URL, res: ServerResponse): void {
     const audience = url.searchParams.get('audience') ?? '';
@@ -648,15 +652,29 @@ export class HumanAuth {
       return html(res, 400, page('unknown audience', `<p>Unknown audience <code>${esc(audience)}</code>.</p>`));
     }
     if (!this.discordOn) return html(res, 503, page('login unavailable', '<p>Discord login is not configured on this node.</p>'));
+    const email = url.searchParams.get('email');
+    const signIn = `/login?audience=${encodeURIComponent(audience)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
     const a = this.sessionAccount(req);
-    if (!a || a.discord) {
-      const email = url.searchParams.get('email');
-      return redirect(res, `/login?audience=${encodeURIComponent(audience)}${email ? `&email=${encodeURIComponent(email)}` : ''}`);
-    }
+    const meant = url.searchParams.get('sub');
+    if (a && meant && a.sub !== meant) return redirect(res, `${signIn}&switch=1`);
+    if (!a || a.discord) return redirect(res, signIn);
+    const audienceName = this.d.audiences.get()[audience]?.name;
+    securePage(res, 200, (nonce) =>
+      discordConnectPage({ ...this.at(), name: displayName(a), audience, ...(audienceName ? { audienceName } : {}), other: `${signIn}&switch=1`, nonce }),
+    );
+  }
+
+  /** That page's button: the link round trip for the session's account, bound to this browser like the account page's. */
+  private discordLinkStart(req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>): void {
+    const audience = String(b.audience ?? '');
+    if (!this.discordOn || !this.audienceRedirect(audience)) return json(res, 400, { error: 'nothing to connect here' });
+    const a = this.sessionAccount(req);
+    if (!a) return json(res, 401, { error: 'that sign-in has ended — sign in again' });
+    if (a.discord) return json(res, 400, { error: 'this account already has Discord connected' });
     const nonce = randomBytes(24).toString('base64url');
     const state = this.newState({ intent: 'link', provider: 'discord', sub: a.sub, nonce, audience, exp: Date.now() + STATE_TTL_MS });
     res.setHeader('set-cookie', this.linkCookie(nonce, STATE_TTL_MS / 1000, '/oauth/callback'));
-    this.toDiscord(res, state);
+    json(res, 200, { url: `${this.d.cfg.publicUrl}/login/discord?state=${state}` });
   }
 
   private async callback(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
@@ -938,7 +956,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       if (!live) {
         const age = dc.checkedAt ? Date.now() - Date.parse(dc.checkedAt) : Infinity;
         if (age <= DISCORD_SNAPSHOT_MAX_AGE_MS) discordGrant = dc.grant ?? null;
-        else note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
+        else if (this.d.roles.get().guildId) note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
       }
     }
     return { sub: account.sub, name: displayName(account), grant: mergeGrants(discordGrant, operatorGrant(account)), account, note };
