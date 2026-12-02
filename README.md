@@ -206,6 +206,13 @@ ticket's name. `GET /tickets/invites?email=…` (or `?ref=…`) lists them (`cod
 `claimedBy` once an agent enrolled; a refunded ticket still lists, with `refunded: true`);
 `DELETE /tickets/invites/<code>` revokes an unclaimed one. A refund revokes the ticket's unclaimed invites
 and strips every scope and audience from the agents enrolled through them (they keep their identity).
+
+The ticket site can also widen what one of its tickets' agents reaches, once it has decided about that
+agent (an organizer confirmed it, say): `PUT /tickets/agents/<sub>/audiences/<audience>` adds a service
+to the agent's own list, and `DELETE` on the same path takes it back; both answer `{sub, audiences}` and
+are safe to repeat. Only a service named in ticket-defaults `allowed.audiences`, and only an agent
+enrolled through a ticket that still stands (anything else is 404 `no_agent`). An invite never carries
+such a service by itself, so an agent has it only while the site says so.
 `GET /enroll` is a short page pointing at `/agents.md`, so `enrolUrl` is usable in a browser.
 
 Sending mail: `EMAIL_PROVIDER=resend` with `RESEND_API_KEY` and `EMAIL_FROM` (e.g.
