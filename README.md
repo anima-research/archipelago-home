@@ -69,6 +69,13 @@ keeps their `human:discord:` sub), turn TOTP on (QR + ten single-use recovery co
 remove passkeys, link Discord to a local account, link or unlink Google. The page's credential is its own login token,
 so it is always a recent sign-in.
 
+A service can put its own "Connect Discord" button on its page: a link to this node's
+`https://<HN_DOMAIN>/login/discord/link?audience=<the service>` (optionally `&sub=` the account it means, and `&email=`
+to fill the sign-in form). The node shows a page naming the account that browser is signed in as here
+(its session); the button there links Discord to it and returns the person to the service signed in.
+With no session, with Discord linked already, or with a session for another account than `sub`, it
+is that service's ordinary sign-in.
+
 Accounts for people without Discord come from the operator — there is no open sign-up. Run
 `hn user` as the service user (`sudo -u hn …` on the identity box; it refuses to run as root,
 since a root-owned 0600 `accounts.json` would lock the service out):
@@ -149,7 +156,8 @@ Tickets arrive two ways:
   makes nothing); 503 without a usable `config/ticket-defaults.json` (the body says whether it is missing
   or refused). `name` goes through the checks a person picking their own name gets (not taken, not reserved,
   not an address); a name that fails is dropped and the body says `nameAccepted: false`. `GET /tickets/<email>`
-  → `{held, claimedBy?, addedAt?}`. `DELETE /tickets/<email>` → 204 — a refund: first everything the ticket
+  → `{held, claimedBy?, addedAt?, discord?}`: `discord` is `{id, name?}`, the Discord identity linked to
+  the account that took the ticket up. `DELETE /tickets/<email>` → 204 — a refund: first everything the ticket
   gave is taken back (the account's copy of the grant, the ticket's unclaimed invites, the grants of agents
   enrolled through them — the identities all stay), then the ticket is removed; if taking back fails the
   ticket stays and the answer is 500, to retry. A new purchase gives the grant back at the next sign-in.
@@ -218,7 +226,7 @@ restart; a file that doesn't parse or validate is refused and the last good one 
 |---|---|
 | `audiences.json` | the services: login redirect, scopes a login must hold, API and MCPL endpoints (`/services`); optional `name`, `description` and `url` list a service on the home page. Admins edit it from `/account` |
 | `site.json` | optional: what the node is called for people — `{"name": "…", "description": "…"}` — on the home page and every page's header (default: the issuer domain) |
-| `roles.json` | Discord guild roles → scopes (only with Discord on) |
+| `roles.json` | Discord guild roles → scopes (only with Discord on). With no guild (`{"guildId": "", "map": {}}`) no roles are read: Discord is asked only who the person is, and signs in the account it is linked to |
 | `invite-policy.json` | the sponsor console: who may open it, which scopes a sponsor may pass to their agent, what every invite and every anchored invite carries, which audiences follow from which scopes |
 | `ticket-defaults.json` | what a ticket grants by default (audiences + scopes) and the most one may carry (`allowed`), for the ticket site's `POST /tickets` and `hn ticket add` |
 | `agents.md` | optional: this deployment's own `/agents.md` in place of the repo's `docs/AGENTS.md` |

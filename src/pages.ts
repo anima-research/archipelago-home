@@ -251,6 +251,34 @@ if ($('em')) {
   return shell('Sign in', o.nonce, body, script, o);
 }
 
+// ── /login/discord/link: a service's "Connect Discord", asked here first ──
+
+/** Which account here the Discord account is about to be connected to, and the button that does it. */
+export function discordConnectPage(o: PageSite & { name: string; audience: string; audienceName?: string; other: string; nonce: string }): string {
+  const target = AUDIENCE_LABEL[o.audience] ?? o.audienceName ?? o.audience;
+  const body = `
+<h1>Connect Discord</h1>
+<p class="dim">then back to <b>${esc(target)}</b></p>
+<p id="err" class="err" role="alert"></p>
+<div class="card">
+  <p class="dim small">You're signed in here as</p>
+  <p><b>${esc(o.name)}</b></p>
+  <button id="go" class="btn primary block" type="button">Connect Discord to this account</button>
+  <p class="small">Discord asks you to confirm it's you. From then on, signing in with Discord opens this account.</p>
+  <p class="small"><a href="${esc(o.other)}">Use another account</a></p>
+</div>`;
+  const script = `
+const S = ${scriptJson({ audience: o.audience })};
+$('go').onclick = async () => {
+  $('err').textContent = ''; $('go').disabled = true;
+  const r = await post('/login/discord/link', { audience: S.audience });
+  if (r.body && r.body.url) return location.assign(r.body.url);
+  $('go').disabled = false;
+  $('err').textContent = r.body.error || 'That didn’t work.';
+};`;
+  return shell('Connect Discord', o.nonce, body, script, o);
+}
+
 // ── /account ──
 
 export function accountPage(at: PageSite, nonce: string): string {

@@ -126,6 +126,11 @@ async function discordLogin(audience: string, b = base) {
   return get(`/oauth/callback?state=${state}&code=x`, b);
 }
 
+test('with a guild and no bot token, Discord is asked for the member-reading scope as well', async () => {
+  const start = await get('/login?audience=eidoverse&via=discord');
+  assert.equal(new URL(start.location!).searchParams.get('scope'), 'identify guilds.members.read');
+});
+
 test('chooser page: CSP + no framing, unknown audience refused', async () => {
   const r = await get('/login?audience=eidoverse');
   assert.equal(r.status, 200);

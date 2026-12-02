@@ -4,6 +4,9 @@
  *
  *   GET  /login?audience=…        chooser: Discord · Google · username+password · passkey
  *   GET  /login/discord?state=…   → Discord OAuth (`?via=discord` on /login skips the chooser)
+ *   GET  /login/discord/link?audience=…  a service's "Connect Discord": a page naming the account
+ *                                 signed in here (the session); its button (POST, {audience})
+ *                                 links Discord to it and returns to that service signed in
  *   GET  /oauth/callback          Discord's return leg (also: linking Discord to an account)
  *   GET  /login/google?state=…    → Google OIDC (`?via=google` skips the chooser)
  *   GET  /oauth/google/callback   Google's return leg (also: linking Google; claiming an invite)
@@ -89,7 +92,7 @@ import { qrSvg } from './qr.js';
 import { clientDataChallenge, COSE_ALGS, verifyAssertion, verifyRegistration, type RelyingParty } from './webauthn.js';
 import { esc, html, json, page, readJson, redirect, securePage } from './http.js';
 import { consoleRequiredScopes, type InvitePolicy } from './policy.js';
-import { accountPage, loginPage, setupPage, type PageSite } from './pages.js';
+import { accountPage, discordConnectPage, loginPage, setupPage, type PageSite } from './pages.js';
 import type { SiteInfo } from './site.js';
 import { SESSION_COOKIE, type SessionStore } from './sessions.js';
 
@@ -347,6 +350,7 @@ export class HumanAuth {
       else if (!this.d.allow(ip)) json(res, 429, { error: 'too many requests — wait a minute' });
       else if (p === '/login') await this.loginPage(req, url, res);
       else if (p === '/login/discord') this.discordStart(url, res);
+      else if (p === '/login/discord/link') this.discordLinkFor(req, url, res);
       else if (p === '/oauth/callback') await this.callback(req, url, res);
       else if (p === '/login/google') this.googleStart(url, res);
       else if (p === '/oauth/google/callback') await this.googleCallback(req, url, res);
@@ -380,6 +384,7 @@ export class HumanAuth {
     '/login/email/begin': (_q, res, b, ip) => this.emailLoginBegin(res, b, ip),
     '/login/email/finish': (_q, res, b, ip) => this.emailLoginFinish(res, b, ip),
     '/login/session': (q, res, b) => this.loginSession(q, res, b),
+    '/login/discord/link': (q, res, b) => this.discordLinkStart(q, res, b),
     '/account/signout': (q, res) => this.signOut(q, res),
     '/account/email/begin': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkBegin(res, t, b, ip)),
     '/account/email/finish': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkFinish(res, t, b, ip)),
@@ -623,10 +628,53 @@ export class HumanAuth {
   }
 
   private toDiscord(res: ServerResponse, state: string): void {
+    // The member-reading scope is asked only when roles are read with the person's own token:
+    // a guild in roles.json and no bot token.
+    const identifyOnly = Boolean(this.d.cfg.discordBotToken) || !this.d.roles.get().guildId;
     redirect(
       res,
-      authorizeUrl(this.d.cfg.discordClientId!, `${this.d.cfg.publicUrl}/oauth/callback`, state, oauthScopes(Boolean(this.d.cfg.discordBotToken))),
+      authorizeUrl(this.d.cfg.discordClientId!, `${this.d.cfg.publicUrl}/oauth/callback`, state, oauthScopes(identifyOnly)),
     );
+  }
+
+  /**
+   * "Connect Discord" pressed on a service's own page (GET /login/discord/link?audience=…[&sub=…&email=…]).
+   * This page asks first, naming the account this browser is signed in as here: linking is what lets
+   * a Discord account sign in as it, so it is never started by a link alone. The button (POST, below)
+   * starts the round trip; after it the person returns to that service signed in.
+   * With no session here, or Discord connected already, it is that service's ordinary sign-in; and when
+   * the service says whose account it means (`sub`) and the session is someone else's, a sign-in as
+   * another account.
+   */
+  private discordLinkFor(req: IncomingMessage, url: URL, res: ServerResponse): void {
+    const audience = url.searchParams.get('audience') ?? '';
+    if (!this.audienceRedirect(audience)) {
+      return html(res, 400, page('unknown audience', `<p>Unknown audience <code>${esc(audience)}</code>.</p>`));
+    }
+    if (!this.discordOn) return html(res, 503, page('login unavailable', '<p>Discord login is not configured on this node.</p>'));
+    const email = url.searchParams.get('email');
+    const signIn = `/login?audience=${encodeURIComponent(audience)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
+    const a = this.sessionAccount(req);
+    const meant = url.searchParams.get('sub');
+    if (a && meant && a.sub !== meant) return redirect(res, `${signIn}&switch=1`);
+    if (!a || a.discord || a.sub.startsWith('human:discord:')) return redirect(res, signIn);
+    const audienceName = this.d.audiences.get()[audience]?.name;
+    securePage(res, 200, (nonce) =>
+      discordConnectPage({ ...this.at(), name: displayName(a), audience, ...(audienceName ? { audienceName } : {}), other: `${signIn}&switch=1`, nonce }),
+    );
+  }
+
+  /** That page's button: the link round trip for the session's account, bound to this browser like the account page's. */
+  private discordLinkStart(req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>): void {
+    const audience = String(b.audience ?? '');
+    if (!this.discordOn || !this.audienceRedirect(audience)) return json(res, 400, { error: 'nothing to connect here' });
+    const a = this.sessionAccount(req);
+    if (!a) return json(res, 401, { error: 'that sign-in has ended — sign in again' });
+    if (a.discord || a.sub.startsWith('human:discord:')) return json(res, 400, { error: 'this account already has Discord connected' });
+    const nonce = randomBytes(24).toString('base64url');
+    const state = this.newState({ intent: 'link', provider: 'discord', sub: a.sub, nonce, audience, exp: Date.now() + STATE_TTL_MS });
+    res.setHeader('set-cookie', this.linkCookie(nonce, STATE_TTL_MS / 1000, '/oauth/callback'));
+    json(res, 200, { url: `${this.d.cfg.publicUrl}/login/discord?state=${state}` });
   }
 
   private async callback(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
@@ -679,8 +727,10 @@ export class HumanAuth {
       }
       if (!acct) return html(res, 400, page('link failed', '<p>That account can’t take a Discord link right now. Start again from your sign-in settings.</p>'));
       console.error(`[hn] account: ${acct.sub} linked discord:${user.id} (${discordName})`);
-      const out = this.issue('account', { sub: acct.sub, name: displayName(acct), grant: this.storedGrant(acct), account: acct }, 'oauth');
-      return out.ok ? redirect(res, out.redirect) : html(res, out.status, page('no access', `<p>${esc(out.error)}</p>`));
+      // Back to where the link was asked for: the account page, or the service whose page had the button.
+      const out = this.issue(st.audience, { sub: acct.sub, name: displayName(acct), grant: this.storedGrant(acct), account: acct }, 'oauth');
+      if (out.ok) return redirect(res, out.redirect);
+      return html(res, out.status, page('no access', `<p>Discord is connected to your account now, but the account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}).</p>${ACCOUNT_HINT}`));
     }
 
     let acct = this.d.accounts.byDiscord(user.id);
@@ -708,8 +758,14 @@ export class HumanAuth {
       return redirect(res, out.redirect);
     }
     console.error(`[hn] login refused: discord:${user.id} (${user.username}) at ${st.audience} — ${out.error}`);
-    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — your Discord account
-doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '' : ' (you are not in the guild)'}. If you were given an access code, enter it on the sign-in page; otherwise ask an operator for access.</p>${acct ? ACCOUNT_HINT : ''}${this.openHint(st.audience)}`));
+    // A node that reads no Discord roles (no guild in roles.json) has no role to point at.
+    const why = this.d.roles.get().guildId
+      ? `your Discord account
+doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '' : ' (you are not in the guild)'}. If you were given an access code, enter it on the sign-in page; otherwise ask an operator for access.`
+      : acct
+        ? `you’re signed in, but this account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}). Ask an operator for access, then try again.`
+        : `this Discord account isn't connected to an account here. Sign in the way you usually do, then connect Discord from there. If you were given an access code, enter it on the sign-in page.`;
+    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — ${why}</p>${acct ? ACCOUNT_HINT : ''}${this.openHint(st.audience)}`));
   }
 
   private async loginPassword(res: ServerResponse, b: Record<string, unknown>): Promise<void> {
@@ -903,7 +959,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       if (!live) {
         const age = dc.checkedAt ? Date.now() - Date.parse(dc.checkedAt) : Infinity;
         if (age <= DISCORD_SNAPSHOT_MAX_AGE_MS) discordGrant = dc.grant ?? null;
-        else note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
+        else if (this.d.roles.get().guildId) note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
       }
     }
     return { sub: account.sub, name: displayName(account), grant: mergeGrants(discordGrant, operatorGrant(account)), account, note };
