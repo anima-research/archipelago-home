@@ -315,6 +315,11 @@ export class HomeNode {
    *   POST   /tickets/invites         {email, ref, agentName?} → 201 {code, enrolUrl, expiresAt, agentsMd}
    *   GET    /tickets/invites?email=…|ref=…
    *   DELETE /tickets/invites/<code>  204 — revoke an unclaimed invite of a ticket
+   *   PUT    /tickets/agents/<sub>/audiences/<audience>   {sub, audiences} — one of a ticket's agents may
+   *                                   reach a further service (one the ticket site may hand out:
+   *                                   ticket-defaults `allowed.audiences`); the site says so when it
+   *                                   has decided about that agent
+   *   DELETE /tickets/agents/<sub>/audiences/<audience>   {sub, audiences} — and takes it back
    */
   private async ticketsApi(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
     const token = this.cfg.ticketsToken;
@@ -323,6 +328,7 @@ export class HomeNode {
     if (!m || !constantEqual(m[1]!, token)) return json(res, 401, { error: 'unauthorized' });
     const { tickets } = this;
     if (url.pathname === '/tickets/invites' || url.pathname.startsWith('/tickets/invites/')) return this.ticketInvites(req, url, res);
+    if (url.pathname.startsWith('/tickets/agents/')) return this.ticketAgentAudience(req, url, res);
     if (req.method === 'POST' && url.pathname === '/tickets') {
       const b = ((await readJson(req)) ?? {}) as Record<string, unknown>;
       const email = clean(b.email, 254);
@@ -403,6 +409,39 @@ export class HomeNode {
       return;
     }
     json(res, 404, { error: 'not found' });
+  }
+
+  /**
+   * The ticket site adds a service to, or takes one from, what an agent of one
+   * of its tickets may reach. Only an agent enrolled through a live ticket's
+   * invite, and only a service the site may hand out (ticket-defaults
+   * `allowed.audiences`). Both ways are safe to repeat. A refunded ticket's
+   * agents are not its agents any more: 404.
+   */
+  private ticketAgentAudience(req: IncomingMessage, url: URL, res: ServerResponse): void {
+    const m = /^\/tickets\/agents\/([^/]+)\/audiences\/([^/]+)$/.exec(url.pathname);
+    if (!m || (req.method !== 'PUT' && req.method !== 'DELETE')) return json(res, 404, { error: 'not found' });
+    let sub = '';
+    let audience = '';
+    try {
+      sub = decodeURIComponent(m[1]!);
+      audience = decodeURIComponent(m[2]!);
+    } catch {
+      /* a malformed escape names nobody */
+    }
+    const p = this.principals.bySub(sub);
+    if (!p || p.kind !== 'agent' || !p.sponsorTicket || !this.tickets.byId(p.sponsorTicket)) return json(res, 404, { error: 'no_agent' });
+    if (!this.audiences.get()[audience] || !this.ticketDefaults.get().allowed.audiences.includes(audience)) {
+      return json(res, 400, { error: `"${audience}" is not a service the ticket site may hand out (ticket-defaults allowed.audiences)` });
+    }
+    const add = req.method === 'PUT';
+    // No list means every service already: nothing to add, and nothing here to narrow.
+    const had = p.audiences;
+    if (had && had.includes(audience) !== add) {
+      this.principals.update(sub, (x) => ({ ...x, audiences: add ? [...(x.audiences ?? []), audience] : (x.audiences ?? []).filter((a) => a !== audience) }));
+      console.error(`[hn] tickets api: ${sub} ${add ? 'may now reach' : 'no longer reaches'} ${audience}`);
+    }
+    json(res, 200, { sub, audiences: this.principals.bySub(sub)?.audiences ?? null });
   }
 
   /** The ticket's grant as it is now, onto the account that took it up. */

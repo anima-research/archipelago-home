@@ -372,3 +372,39 @@ test('small things: bearer spellings, token length, invisible characters, names,
     n2.stop();
   }
 });
+
+test('the ticket site adds a service to one of its tickets\' agents, and takes it back', async () => {
+  await api('POST', '/tickets', { email: 'aud-holder@example.org', ref: 'AUD1' });
+  const inv = await api('POST', '/tickets/invites', { email: 'aud-holder@example.org', ref: 'AUD1', agentName: 'Pipit' });
+  assert.equal(inv.status, 201, JSON.stringify(inv.body));
+  const agent = await enrol(inv.body.code, 'Pipit');
+  const sub = agent.body.sub as string;
+  const path = (aud: string, s = sub) => `/tickets/agents/${encodeURIComponent(s)}/audiences/${aud}`;
+  const tokenFor = async (aud: string) => (await raw('POST', '/token', makeTokenRequest(agent.key.privateKey, agent.key.id, 'id.test', aud))).status;
+
+  assert.equal(await tokenFor('gate'), 403, 'not before the site says so');
+  const put = await api('PUT', path('gate'));
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.body, { sub, audiences: ['members', 'gate'] });
+  assert.equal(await tokenFor('gate'), 200);
+  assert.deepEqual((await api('PUT', path('gate'))).body.audiences, ['members', 'gate'], 'safe to repeat');
+  assert.equal(await tokenFor('members'), 200, 'what it had stays');
+
+  const del = await api('DELETE', path('gate'));
+  assert.deepEqual([del.status, del.body.audiences], [200, ['members']]);
+  assert.equal(await tokenFor('gate'), 403);
+  assert.equal((await api('DELETE', path('gate'))).status, 200, 'safe to repeat');
+
+  // only a service the site may hand out, and one this node has
+  assert.equal((await api('PUT', path('docs'))).status, 400);
+  assert.equal((await api('PUT', path('ghost'))).status, 400);
+  // only an agent of a ticket, and only with the site's token
+  assert.equal((await api('PUT', path('gate', 'agent:nobody@guest'))).status, 404);
+  assert.equal((await raw('PUT', path('gate'))).status, 401);
+  assert.equal((await api('POST', path('gate'))).status, 404);
+
+  // a refunded ticket's agents are not the site's to widen any more
+  assert.equal((await api('DELETE', '/tickets/aud-holder%40example.org')).status, 204);
+  assert.equal((await api('PUT', path('gate'))).status, 404);
+  assert.equal(await tokenFor('gate'), 403);
+});
