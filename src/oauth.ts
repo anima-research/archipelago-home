@@ -83,12 +83,15 @@ export async function completeOAuth(
   if (!user?.id) throw new Error('oauth: malformed /users/@me');
 
   // 404 here = authenticated fine but not in the guild — a policy outcome,
-  // not an error.
-  const member = opts.botToken
-    ? await botGuildMember(opts.botToken, opts.guildId, user.id, fetchImpl)
-    : await readMember(
-        await fetchImpl(`${API_BASE}/users/@me/guilds/${opts.guildId}/member`, { headers: { authorization: auth } }),
-      );
+  // not an error. A node with no guild in roles.json reads no roles at all:
+  // Discord is then only a way to say who you are.
+  const member = !opts.guildId
+    ? null
+    : opts.botToken
+      ? await botGuildMember(opts.botToken, opts.guildId, user.id, fetchImpl)
+      : await readMember(
+          await fetchImpl(`${API_BASE}/users/@me/guilds/${opts.guildId}/member`, { headers: { authorization: auth } }),
+        );
 
   return { user, member };
 }

@@ -309,7 +309,7 @@ export class HomeNode {
    * token configured the routes don't exist.
    *
    *   POST   /tickets                 {email, ref, name?, note?, scopes?, audiences?} → 201 made, 200 known
-   *   GET    /tickets/<email>         {held, claimedBy?, addedAt?}
+   *   GET    /tickets/<email>         {held, claimedBy?, addedAt?, discord?: {id, name?}}
    *   DELETE /tickets/<email>         204 — a refund: what the ticket gave goes (its account's copy,
    *                                   its unclaimed invites, its agents' grants); the identities stay
    *   POST   /tickets/invites         {email, ref, agentName?} → 201 {code, enrolUrl, expiresAt, agentsMd}
@@ -373,7 +373,11 @@ export class HomeNode {
     if (!em || !usableEmail(email)) return json(res, req.method === 'GET' || req.method === 'DELETE' ? 400 : 404, { error: 'not an address' });
     if (req.method === 'GET') {
       const t = tickets.byEmail(email);
-      return json(res, 200, t ? { held: true, addedAt: t.addedAt, ...(t.claimedBy ? { claimedBy: t.claimedBy } : {}) } : { held: false });
+      // The Discord identity of the account that took the ticket up, so the ticket site can
+      // know its holder there (a Discord id is not a secret; the site already holds the address).
+      const d = t?.claimedBy ? this.accounts.bySub(t.claimedBy)?.discord : undefined;
+      const discord = d ? { discord: { id: d.id, ...(d.name ? { name: d.name } : {}) } } : {};
+      return json(res, 200, t ? { held: true, addedAt: t.addedAt, ...(t.claimedBy ? { claimedBy: t.claimedBy, ...discord } : {}) } : { held: false });
     }
     if (req.method === 'DELETE') {
       const t = tickets.byEmail(email);
