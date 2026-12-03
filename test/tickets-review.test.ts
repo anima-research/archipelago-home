@@ -408,3 +408,24 @@ test('the ticket site adds a service to one of its tickets\' agents, and takes i
   assert.equal((await api('PUT', path('gate'))).status, 404);
   assert.equal(await tokenFor('gate'), 403);
 });
+
+test('an agent its sponsor invited here on the node (the invite names no ticket) is an agent of the ticket that sponsor took up', async () => {
+  await api('POST', '/tickets', { email: 'console-holder@example.org', ref: 'CON1' });
+  await emailLogin('console-holder@example.org', 'members');
+  const holder = node.accounts.byEmail('console-holder@example.org')!.sub;
+  assert.equal(node.tickets.byEmail('console-holder@example.org')!.claimedBy, holder);
+  // what enrolling with an invite made from the holder's own account leaves: a sponsor, no sponsorTicket
+  const agent = (sub: string, name: string, sponsor: string) =>
+    node.principals.add({ sub, name, kind: 'agent', scopes: ['members:member'], audiences: ['members'], claims: { tier: 'sponsored', sponsor, sponsorName: 'Holder' } });
+  agent('agent:console@guest', 'console', holder);
+  const path = (s: string) => `/tickets/agents/${encodeURIComponent(s)}/audiences/gate`;
+  const put = await api('PUT', path('agent:console@guest'));
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.body.audiences, ['members', 'gate']);
+  // a sponsor that holds no ticket here: not the site's agent to widen
+  agent('agent:stray@guest', 'stray', 'human:email:nobody');
+  assert.equal((await api('PUT', path('agent:stray@guest'))).status, 404);
+  // the sponsor's ticket refunded: no longer either
+  assert.equal((await api('DELETE', '/tickets/console-holder%40example.org')).status, 204);
+  assert.equal((await api('PUT', path('agent:console@guest'))).status, 404);
+});
