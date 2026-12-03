@@ -41,7 +41,7 @@ import {
   type AudiencesConfig,
   type RolesConfig,
 } from './stores.js';
-import type { JsonStore } from './stores.js';
+import type { JsonStore, Principal } from './stores.js';
 
 export interface ServerConfig {
   iss: string; // e.g. id.animalabs.ai
@@ -430,7 +430,7 @@ export class HomeNode {
       /* a malformed escape names nobody */
     }
     const p = this.principals.bySub(sub);
-    if (!p || p.kind !== 'agent' || !p.sponsorTicket || !this.tickets.byId(p.sponsorTicket)) return json(res, 404, { error: 'no_agent' });
+    if (!p || p.kind !== 'agent' || !this.agentTicket(p)) return json(res, 404, { error: 'no_agent' });
     if (!this.audiences.get()[audience] || !this.ticketDefaults.get().allowed.audiences.includes(audience)) {
       return json(res, 400, { error: `"${audience}" is not a service the ticket site may hand out (ticket-defaults allowed.audiences)` });
     }
@@ -442,6 +442,14 @@ export class HomeNode {
       console.error(`[hn] tickets api: ${sub} ${add ? 'may now reach' : 'no longer reaches'} ${audience}`);
     }
     json(res, 200, { sub, audiences: this.principals.bySub(sub)?.audiences ?? null });
+  }
+
+  /** The standing ticket an agent belongs to: the one its invite came from, or, for an agent enrolled with an invite
+   *  its sponsor made here on the node (such an invite names no ticket), the ticket its sponsor's account took up. */
+  private agentTicket(p: Principal): Ticket | undefined {
+    if (p.sponsorTicket) return this.tickets.byId(p.sponsorTicket);
+    const sponsor = p.claims?.sponsor;
+    return typeof sponsor === 'string' ? this.tickets.all().find((t) => t.claimedBy === sponsor) : undefined;
   }
 
   /** The ticket's grant as it is now, onto the account that took it up. */
