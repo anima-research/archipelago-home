@@ -109,19 +109,103 @@ export function verifyToken(token: string, opts: VerifyOpts): VerifyOutcome {
   return { ok: true, payload };
 }
 
+export interface JtiCacheOptions {
+  /** Maximum number of live JTI entries kept in memory. Default 100,000. */
+  maxEntries?: number;
+  /** Minimum interval (ms) between periodic full expiry sweeps. Default 30,000. */
+  sweepIntervalMs?: number;
+  /** Bounded O(1) expiry probes executed at the head of the map per claim. Default 4. */
+  amortizedProbes?: number;
+}
+
+export const DEFAULT_JTI_MAX_ENTRIES = 100_000;
+const DEFAULT_JTI_SWEEP_INTERVAL_MS = 30_000;
+const DEFAULT_JTI_AMORTIZED_PROBES = 4;
+
 /**
- * Single-use guard for login-redirect tokens (§8): in-memory seen-set with
- * expiry-based eviction. A restart forgetting the set is covered by the
- * token's own 10-minute exp.
+ * Single-use guard for login-redirect tokens (§8): bounded in-memory seen-set
+ * with amortized O(1) head eviction, periodic expiry sweeps, and fail-closed
+ * cap enforcement (preventing unbounded memory growth and O(N) per-claim CPU
+ * DoS while never evicting unexpired JTIs).
  */
 export class JtiCache {
   private seen = new Map<string, number>(); // jti → exp unix-seconds
+  private readonly maxEntries: number;
+  private readonly sweepIntervalMs: number;
+  private readonly amortizedProbes: number;
+  private lastSweepMs = 0;
 
-  /** Returns true when the jti is fresh (and records it); false on replay. */
+  constructor(opts: JtiCacheOptions = {}) {
+    const maxEntries = opts.maxEntries ?? DEFAULT_JTI_MAX_ENTRIES;
+    if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
+      throw new RangeError(`JtiCache maxEntries must be a positive safe integer, got ${String(maxEntries)}`);
+    }
+    const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_JTI_SWEEP_INTERVAL_MS;
+    if (typeof sweepIntervalMs !== 'number' || !Number.isFinite(sweepIntervalMs) || sweepIntervalMs < 0) {
+      throw new RangeError(`JtiCache sweepIntervalMs must be a non-negative finite number, got ${String(sweepIntervalMs)}`);
+    }
+    const amortizedProbes = opts.amortizedProbes ?? DEFAULT_JTI_AMORTIZED_PROBES;
+    if (!Number.isSafeInteger(amortizedProbes) || amortizedProbes < 0) {
+      throw new RangeError(`JtiCache amortizedProbes must be a non-negative safe integer, got ${String(amortizedProbes)}`);
+    }
+    this.maxEntries = maxEntries;
+    this.sweepIntervalMs = sweepIntervalMs;
+    this.amortizedProbes = amortizedProbes;
+  }
+
+  /** Number of entries currently retained in the cache. */
+  get size(): number {
+    return this.seen.size;
+  }
+
+  private evictExpiredHead(nowSec: number): void {
+    let checked = 0;
+    for (const [k, exp] of this.seen) {
+      if (checked >= this.amortizedProbes) break;
+      checked++;
+      if (exp <= nowSec) {
+        this.seen.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private sweepExpired(nowSec: number, nowMs: number): void {
+    for (const [k, exp] of this.seen) {
+      if (exp <= nowSec) this.seen.delete(k);
+    }
+    this.lastSweepMs = nowMs;
+  }
+
+  /**
+   * Returns true when `jti` is fresh and recorded; false on replay, expired
+   * input, or when the cache is at capacity with live unexpired entries
+   * (fail-closed so a live single-use token is never evicted early).
+   */
   claim(jti: string, expUnixSec: number, nowMs = Date.now()): boolean {
     const now = nowMs / 1000;
-    for (const [k, exp] of this.seen) if (exp <= now) this.seen.delete(k);
-    if (this.seen.has(jti)) return false;
+    if (!Number.isFinite(expUnixSec) || expUnixSec <= now) return false;
+
+    const existing = this.seen.get(jti);
+    if (existing !== undefined) {
+      if (existing > now) return false;
+      this.seen.delete(jti);
+    }
+
+    if (this.lastSweepMs === 0) {
+      this.lastSweepMs = nowMs;
+    } else if (nowMs - this.lastSweepMs >= this.sweepIntervalMs) {
+      this.sweepExpired(now, nowMs);
+    } else {
+      this.evictExpiredHead(now);
+    }
+
+    if (this.seen.size >= this.maxEntries) {
+      this.sweepExpired(now, nowMs);
+      if (this.seen.size >= this.maxEntries) return false;
+    }
+
     this.seen.set(jti, expUnixSec);
     return true;
   }
