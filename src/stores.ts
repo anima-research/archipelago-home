@@ -517,6 +517,13 @@ export interface AudienceConfig {
    * the open ones). Absent = only people with a grant get in.
    */
   signup?: { scopes?: string[] };
+  /**
+   * Open to everyone with an account on this node, holding `scopes` (default:
+   * its requiredScopes) for THIS audience only — for a service that keeps its
+   * own permissions. Unlike `signup` it makes no accounts and admits nobody
+   * without one.
+   */
+  accounts?: { scopes?: string[] };
 }
 
 export type AudiencesConfig = Record<string, AudienceConfig>;
@@ -539,7 +546,13 @@ export function signupGrant(all: AudiencesConfig, name: string): RoleGrant | nul
   return a?.signup ? { scopes: [...(a.signup.scopes ?? a.requiredScopes ?? [])] } : null;
 }
 
-/** `signup` must be a plain object, its `scopes` (if any) strings — else the
+/** What an audience gives everyone who has an account here, or null if it needs a grant. */
+export function accountsGrant(all: AudiencesConfig, name: string, hasAccount: boolean): RoleGrant | null {
+  const a = NODE_AUDIENCES.has(name) || !hasAccount ? undefined : all[name];
+  return a?.accounts ? { scopes: [...(a.accounts.scopes ?? a.requiredScopes ?? [])] } : null;
+}
+
+/** `signup` (and `accounts`) must be a plain object, its `scopes` (if any) strings — else the
  *  file is refused and the last good one stays (an array would open the
  *  audience; a number in scopes would mint tokens verifiers reject). */
 function signupOk(s: unknown, required: string[]): boolean {
@@ -619,6 +632,7 @@ export function audiencesStore(path: string): JsonStore<AudiencesConfig> {
         if (!v || typeof v.redirect !== 'string') return null;
         if (v.requiredScopes != null && !scopeList(v.requiredScopes)) return null; // null = none, as it always read
         if (v.signup !== undefined && !signupOk(v.signup, v.requiredScopes ?? [])) return null;
+        if (v.accounts !== undefined && !signupOk(v.accounts, v.requiredScopes ?? [])) return null;
       }
       return raw as AudiencesConfig;
     },

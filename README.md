@@ -97,6 +97,14 @@ Throttles: 5 wrong passwords lock that username for 15 minutes; 10 wrong codes l
 factor for 15 minutes; a sign-in ticket allows 5 code tries. Passkeys are never throttled by
 these, so they remain a way in during a lockout.
 
+## Audiences open to every account
+
+An audience with `"accounts": {}` in `audiences.json` (optionally `{"scopes": [...]}`, default its
+`requiredScopes`) admits anyone who **has an account on this node**, holding those scopes for that
+audience only. Use it for a service that keeps its own permissions, so a new account needs no scope
+to reach it. Without this, an account with no scopes is refused everywhere ("no qualifying role").
+It makes no accounts and lets in nobody without one; `withhold` one of its scopes to keep a person out.
+
 ## Audiences open to newcomers
 
 An audience with `"signup": {}` in `audiences.json` (optionally `{"scopes": [...]}`, default its

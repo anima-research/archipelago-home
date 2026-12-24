@@ -51,6 +51,7 @@ import {
   NODE_AUDIENCES,
   grantForRoles,
   openSites,
+  accountsGrant,
   signupGrant,
   type AudiencesConfig,
   type JsonStore,
@@ -1017,7 +1018,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
     const live = this.d.accounts.bySub(who.sub);
     // Codes, and an audience open to newcomers, count for that audience only.
     const grant = withheld(
-      mergeGrants(who.grant, this.d.codes.grantFor(live?.codes, audience), signupGrant(this.d.audiences.get(), audience)),
+      mergeGrants(who.grant, this.d.codes.grantFor(live?.codes, audience), signupGrant(this.d.audiences.get(), audience), accountsGrant(this.d.audiences.get(), audience, !!live && !live.disabled)),
       live,
     );
     if (audience === 'account') {
