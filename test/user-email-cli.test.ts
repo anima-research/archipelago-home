@@ -6,11 +6,12 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountStore } from '../src/accounts.js';
+import { tsArgs } from './helpers/runtime.js';
 
 test('hn user add/set --email: no setup link, one account per address, and an email identity keeps its address', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hn-email-cli-'));
   const hn = (...args: string[]) => {
-    const r = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', ...args], {
+    const r = spawnSync(process.execPath, [...tsArgs, 'src/cli.ts', ...args], {
       encoding: 'utf8', env: { ...process.env, HN_DATA_DIR: dir, HN_CONFIG_DIR: dir, HN_DOMAIN: 'id.test' },
     });
     return { code: r.status, out: r.stdout + r.stderr };

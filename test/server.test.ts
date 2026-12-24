@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { HomeNode } from '../src/server.js';
+import { tsArgs } from './helpers/runtime.js';
 
 const ROOT = join(import.meta.dirname, '..');
 const STARTUP_TIMEOUT_MS = 10_000;
@@ -20,7 +21,7 @@ async function startServedNode(): Promise<{
   const dir = mkdtempSync(join(tmpdir(), 'hn-serve-'));
   writeFileSync(join(dir, 'principals.json'), JSON.stringify({ principals: [] }));
   writeFileSync(join(dir, 'audiences.json'), JSON.stringify({}));
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'serve'], {
+  const child = spawn(process.execPath, [...tsArgs, 'src/cli.ts', 'serve'], {
     cwd: ROOT,
     env: {
       ...process.env,

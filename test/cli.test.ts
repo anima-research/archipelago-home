@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountStore, type HumanAccount } from '../src/accounts.js';
+import { tsArgs } from './helpers/runtime.js';
 
 const ROOT = join(import.meta.dirname, '..');
 
@@ -17,7 +18,7 @@ function scratch(rows: HumanAccount[]) {
   const seed = new AccountStore(file);
   for (const r of rows) seed.add(r);
   const hn = (...args: string[]) => {
-    const r = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'user', ...args], {
+    const r = spawnSync(process.execPath, [...tsArgs, 'src/cli.ts', 'user', ...args], {
       cwd: ROOT, encoding: 'utf8', env: { ...process.env, HN_DATA_DIR: dir, HN_CONFIG_DIR: dir },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
