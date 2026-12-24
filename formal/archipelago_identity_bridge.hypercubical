@@ -1,0 +1,107 @@
+-- formal/archipelago_identity_bridge.hypercubical
+-- Constructive 0-postulate formal bridge for @animalabs/archipelago-home:
+--   1. Wire-boundary forgery rejection (`aid1-wire-forged-rejected`,
+--      `aid1-peer-forged-rejected`):
+--      bridging `lib/distnet.hypercubical` (`wire-forged-rejected`) and
+--      `lib/pool.hypercubical` (`peer-forged-rejected`), any `aid1` identity
+--      token or claim frame arriving across a peer/audience wire whose Ed25519
+--      signature / issuer-key verification fails (`verify k v ≡ false`) is
+--      unconditionally stripped to absent (`inl unit`) at the boundary.
+--   2. Standpoint non-interference for curated identity claims
+--      (`aid1-private-claims-withheld`, `aid1-curated-claims-noninterference`,
+--      `aid1-curated-store-valid`):
+--      bridging `lib/distnet.hypercubical` (`curated-private-withheld`,
+--      `standpoint-noninterference`, `curate-valid`), when a home node exposes
+--      only an audience's curated claim slice (`allow : K → Bool`), private
+--      unexposed claims (`allow k ≡ false`, e.g. TOTP secrets, recovery codes,
+--      other-audience entitlements) are withheld at the port and have zero
+--      observable effect on any multi-step audience verification computation.
+
+import "/Users/hyperfounderm5touch/hyperactivity/lib/pool.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/distnet.hypercubical"
+
+-- Audience-scoped claim keys: public/curated identity claims vs home-private secrets
+data AidClaimKey
+  = claim-sub
+  | claim-name
+  | claim-aud
+  | claim-scopes
+  | claim-private-totp
+  | claim-private-recovery
+
+-- Curation predicate for an audience port: exposes only identity claims minted
+-- into the aid1 token, unconditionally withholding home-node private secrets.
+aid1-audience-allow : AidClaimKey → Bool
+aid1-audience-allow claim-sub = true
+aid1-audience-allow claim-name = true
+aid1-audience-allow claim-aud = true
+aid1-audience-allow claim-scopes = true
+aid1-audience-allow claim-private-totp = false
+aid1-audience-allow claim-private-recovery = false
+
+-- Theorem 1 (Wire-Boundary Forgery Rejection, via lib/distnet.hypercubical):
+-- A forged aid1 token/claim payload failing Ed25519 verification (`verify k v ≡ false`)
+-- is unconditionally rejected (stripped to `inl unit`) by `wf-verify`.
+aid1-wire-forged-rejected : {K V : Type} → (verify : K → V → Bool) →
+  (k : K) → (wire : WireId) → (v : V) →
+  verify k v ≡ false →
+  wf-verify verify (wf-ref k wire (inr v)) ≡ wf-ref k wire (inl unit)
+aid1-wire-forged-rejected verify k wire v bad-sig =
+  wire-forged-rejected verify k wire v bad-sig
+
+-- Theorem 2 (Port-Level Forged Claim Rejection, via lib/pool.hypercubical):
+-- Local cryptographic check `ca-check` rejects forged claims at the peer port.
+aid1-peer-forged-rejected : {K V : Type} → (verify : K → V → Bool) →
+  (k : K) → (v : V) →
+  verify k v ≡ false →
+  ca-check verify k (inr v) ≡ inl unit
+aid1-peer-forged-rejected verify k v bad-sig =
+  peer-forged-rejected verify k v bad-sig
+
+-- Theorem 3 (Private Home Secrets Withheld on Audience Port):
+-- TOTP secrets and recovery codes are unconditionally absent (`inl unit`) on
+-- the curated audience store exposed by `aid1-audience-allow`.
+aid1-totp-withheld : {V : Type} → (priv : CAStore AidClaimKey V) →
+  curate-store aid1-audience-allow priv claim-private-totp ≡ inl unit
+aid1-totp-withheld priv =
+  curated-private-withheld aid1-audience-allow priv claim-private-totp refl
+
+aid1-recovery-withheld : {V : Type} → (priv : CAStore AidClaimKey V) →
+  curate-store aid1-audience-allow priv claim-private-recovery ≡ inl unit
+aid1-recovery-withheld priv =
+  curated-private-withheld aid1-audience-allow priv claim-private-recovery refl
+
+-- Theorem 4 (Curation Preserves Cryptographic Validity):
+-- If the home node's full store passes signature verification (`ValidCAStore`),
+-- any curated audience slice preserves validity.
+aid1-curated-store-valid : {K V : Type} → (verify : K → V → Bool) →
+  (allow : K → Bool) → (priv : CAStore K V) →
+  ValidCAStore verify priv → ValidCAStore verify (curate-store allow priv)
+aid1-curated-store-valid verify allow priv vp =
+  curate-valid verify allow priv vp
+
+-- Theorem 5 (Standpoint Non-Interference for Curated Identity Claims):
+-- For ANY multi-step audience verification/authorization computation `p` run
+-- across the peer port, two home-node stores agreeing on the curated claims
+-- (`allow k ≡ true`) yield identical observable outcomes regardless of all
+-- uncurated private state (other audiences' tokens, TOTP seeds, recovery hashes).
+aid1-standpoint-noninterference : {K V A : Type} →
+  (aud-loc home1 home2 : CAStore K V) →
+  (allow : K → Bool) → (verify : K → V → Bool) →
+  ((k : K) → allow k ≡ true → home1 k ≡ home2 k) →
+  (p : Step (StoreSig K V) A) →
+  eval-peer aud-loc (curate-store allow home1) verify p
+  ≡ eval-peer aud-loc (curate-store allow home2) verify p
+aid1-standpoint-noninterference aud-loc home1 home2 allow verify agree p =
+  standpoint-noninterference aud-loc home1 home2 allow verify agree p
+
+-- Corollary specialized to the concrete `AidClaimKey` / `aid1-audience-allow` policy:
+aid1-audience-noninterference : {V A : Type} →
+  (aud-loc home1 home2 : CAStore AidClaimKey V) →
+  (verify : AidClaimKey → V → Bool) →
+  ((k : AidClaimKey) → aid1-audience-allow k ≡ true → home1 k ≡ home2 k) →
+  (p : Step (StoreSig AidClaimKey V) A) →
+  eval-peer aud-loc (curate-store aid1-audience-allow home1) verify p
+  ≡ eval-peer aud-loc (curate-store aid1-audience-allow home2) verify p
+aid1-audience-noninterference aud-loc home1 home2 verify agree p =
+  standpoint-noninterference aud-loc home1 home2 aid1-audience-allow verify agree p

@@ -9,8 +9,8 @@
  * state by `payload.sub`, never by connection. Echo the resolved identity
  * back to the client.
  */
-export { verifyToken, JtiCache, TOKEN_PREFIX } from './token.js';
-export type { Aid1Payload, PrincipalKind, VerifyOpts, VerifyOutcome } from './token.js';
+export { verifyToken, JtiCache, DEFAULT_JTI_MAX_ENTRIES, TOKEN_PREFIX } from './token.js';
+export type { Aid1Payload, JtiCacheOptions, PrincipalKind, VerifyOpts, VerifyOutcome } from './token.js';
 
 export interface WellKnownIdentity {
   scheme: 'ed25519';
