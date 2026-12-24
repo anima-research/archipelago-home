@@ -12,6 +12,7 @@ import { verifyToken, type Aid1Payload } from '../src/token.js';
 import { hashPassword, newSetupCode, normalizeRecovery, sha256hex } from '../src/accounts.js';
 import { base32Decode, hotp, totpStep } from '../src/totp.js';
 import { SoftAuthenticator } from './helpers/authenticator.js';
+import { cookieHeader } from './helpers/cookies.js';
 import { generateKey } from '../src/keys.js';
 import { makeEnrollRequest } from '../src/statements.js';
 
@@ -81,7 +82,6 @@ after(() => node.stop());
 const hdrs = (extra: Record<string, string> = {}) => ({ 'x-real-ip': `10.0.${ipSeq >> 8 & 255}.${ipSeq++ & 255}`, ...extra });
 
 const cookieFor = new Map<string, string>();
-const setCookie = (r: Response) => (r.headers.get('set-cookie') ?? '').split(';')[0]!;
 function keepPageCookie(redirect: unknown, cookie: string) {
   const tok = typeof redirect === 'string' ? /#token=(.+)$/.exec(redirect)?.[1] : undefined;
   if (tok && cookie) cookieFor.set(tok, cookie);
@@ -91,7 +91,7 @@ async function get(path: string, b = base, extra: Record<string, string> = {}) {
   const bearer = /^Bearer (.+)$/.exec(extra.authorization ?? '')?.[1];
   const page = bearer ? cookieFor.get(bearer) : undefined;
   const r = await fetch(b + path, { headers: hdrs({ ...(page ? { cookie: page } : {}), ...extra }), redirect: 'manual' });
-  const out = { status: r.status, text: await r.text(), location: r.headers.get('location'), headers: r.headers, cookie: setCookie(r) };
+  const out = { status: r.status, text: await r.text(), location: r.headers.get('location'), headers: r.headers, cookie: cookieHeader(r) };
   keepPageCookie(out.location, out.cookie);
   return out;
 }
@@ -101,7 +101,7 @@ async function post(path: string, body: unknown, token?: string, b = base) {
     method: 'POST', body: JSON.stringify(body),
     headers: hdrs({ 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...(page ? { cookie: page } : {}) }),
   });
-  const out = { status: r.status, body: (await r.json()) as Record<string, any>, cookie: setCookie(r) };
+  const out = { status: r.status, body: (await r.json()) as Record<string, any>, cookie: cookieHeader(r) };
   keepPageCookie(out.body.redirect, out.cookie);
   return out;
 }
@@ -141,6 +141,11 @@ async function discordLogin(audience: string, b = base) {
   const state = new URL(start.location!).searchParams.get('state')!;
   return get(`/oauth/callback?state=${state}&code=x`, b, { cookie: start.cookie });
 }
+
+test('with a guild and no bot token, Discord is asked for the member-reading scope as well', async () => {
+  const start = await get('/login?audience=eidoverse&via=discord');
+  assert.equal(new URL(start.location!).searchParams.get('scope'), 'identify guilds.members.read');
+});
 
 test('chooser page: CSP + no framing, unknown audience refused', async () => {
   const r = await get('/login?audience=eidoverse');
@@ -492,6 +497,9 @@ test('can’t remove the last way in', async () => {
   const rm = await post('/account/passkeys/remove', { id }, tok);
   assert.equal(rm.status, 400);
   assert.match(rm.body.error, /only way/);
+  node.accounts.update('human:local:gail', a => ({ ...a, email: { address: 'gail@example.org' } }));
+  assert.equal((await post('/account/passkeys/remove', { id }, tok)).status, 400, 'email sign-in is off on this node');
+  assert.equal(node.accounts.byUsername('gail')!.passkeys!.length, 1);
 });
 
 test('with a bot token, password logins re-check Discord roles live', async () => {
@@ -683,7 +691,7 @@ test('codes: a newcomer signs up with Google + a code; the code opens ONLY its o
   googleUser = { sub: 'g-new-0', email: 'newcomer0@gmail.com', email_verified: true };
   assert.equal((await googleLogin('ranker')).status, 403);
   assert.equal(node.accounts.bySub('human:google:g-new-0')!.scopes, undefined);
-  // a Google account never seen before, with the code: signUp() makes its row
+  // a Google account never seen before, with the code: redemption makes its row
   googleUser = { sub: 'g-new', email: 'newcomer@gmail.com', email_verified: true, name: 'New Comer' };
   assert.equal(node.accounts.bySub('human:google:g-new'), undefined);
   const { code: c, cb } = await withCode('ranker', code.toUpperCase().replace(/-/g, ' '), 'google'); // typed sloppily: still the code
@@ -834,6 +842,7 @@ test('open somewhere: a Google newcomer who starts at the wrong door gets an acc
   const closed = await googleLogin('eidoverse');
   assert.equal(closed.status, 403);
   assert.match(closed.text, /signed in, but/);
+  assert.match(closed.text, /open <a href="\/account">your account<\/a>/);
   assert.match(closed.text, /Open to everyone: <a href="https:\/\/notes\.test">notes\.test<\/a>/);
   const row = node.accounts.bySub('human:google:g-open-2');
   assert.ok(row);
@@ -863,6 +872,7 @@ test('open somewhere: a Google newcomer who starts at the wrong door gets an acc
   const d = await discordLogin('eidoverse');
   assert.equal(d.status, 403);
   assert.match(d.text, /Open to everyone: <a href="https:\/\/notes\.test">/);
+  assert.doesNotMatch(d.text, /open <a href="\/account">/); // no account here: nothing to open
   discordRoles = ['r-member'];
 });
 

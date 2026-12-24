@@ -10,11 +10,12 @@ import { HomeNode } from '../src/server.js';
 import { makeEnrollRequest } from '../src/statements.js';
 import { InviteStore, MintLog, PrincipalStore } from '../src/stores.js';
 import { mintToken } from '../src/token.js';
+import { tsArgs } from './helpers/runtime.js';
 
 const ROOT = join(import.meta.dirname, '..');
 
 function runHn(dir: string, ...args: string[]) {
-  const r = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', ...args], {
+  const r = spawnSync(process.execPath, [...tsArgs, 'src/cli.ts', ...args], {
     cwd: ROOT,
     encoding: 'utf8',
     env: { ...process.env, HN_DOMAIN: 'id.test', HN_DATA_DIR: dir, HN_CONFIG_DIR: dir },
@@ -50,10 +51,11 @@ test('a CLI invite revocation survives a concurrent console mint before the poll
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const m1 = await fetch(`${base}/console/invites`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${sponsorTok}`, 'content-type': 'application/json', 'x-real-ip': '198.51.100.40' },
+      headers: { authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted', 'content-type': 'application/json', 'x-real-ip': '198.51.100.40' },
       body: JSON.stringify({ label: 'first' }),
     });
     assert.equal(m1.status, 200);
@@ -64,7 +66,7 @@ test('a CLI invite revocation survives a concurrent console mint before the poll
 
     const m2 = await fetch(`${base}/console/invites`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${sponsorTok}`, 'content-type': 'application/json', 'x-real-ip': '198.51.100.41' },
+      headers: { authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted', 'content-type': 'application/json', 'x-real-ip': '198.51.100.41' },
       body: JSON.stringify({ label: 'second' }),
     });
     assert.equal(m2.status, 200);
@@ -190,7 +192,8 @@ test('hn invite keeps a use count, a lifetime and a date that are given', () => 
   assert.equal(d.maxUses, 1);
 });
 
-test('enrollment spends the invite under its lock before adding the principal, maps races to 403, and throws on unreadable files', async () => {
+// This test deliberately waits out the five-second store lock before checking the response.
+test('enrollment spends the invite under its lock before adding the principal, maps races to 403, and throws on unreadable files', { timeout: 15_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hn-enroll-lock-'));
   writeFileSync(join(dir, 'principals.json'), JSON.stringify({ principals: [] }));
   writeFileSync(join(dir, 'audiences.json'), JSON.stringify({ eidoverse: { redirect: 'https://worlds.test/auth', requiredScopes: ['worlds:join'] } }));
@@ -368,7 +371,7 @@ test('a stale lock in an unwritable directory fails invite and principal writes 
       }
       console.log(JSON.stringify({ invCode, prinCode }));
     `;
-    const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    const r = spawnSync(process.execPath, [...tsArgs, '--input-type=module', '-e', script], {
       cwd: ROOT,
       encoding: 'utf8',
       env: { ...process.env, LOCK_TEST_DIR: dir },

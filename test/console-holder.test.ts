@@ -43,6 +43,7 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     for (const [method, path, body] of [
       ['GET', '/console/me', undefined],
@@ -52,7 +53,7 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       const r = await fetch(`${base}${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${agentTok}`,
+          authorization: `Bearer ${agentTok}`, cookie: '__Host-hn_console=hand-minted',
           'x-real-ip': '198.51.100.10',
           ...(body ? { 'content-type': 'application/json' } : {}),
         },
@@ -78,9 +79,10 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const before = await fetch(`${base}/console/me`, {
-      headers: { authorization: `Bearer ${personTok}`, 'x-real-ip': '198.51.100.11' },
+      headers: { authorization: `Bearer ${personTok}`, cookie: '__Host-hn_console=hand-minted', 'x-real-ip': '198.51.100.11' },
     });
     assert.equal(before.status, 200);
 
@@ -92,7 +94,7 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       const r = await fetch(`${base}${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${personTok}`,
+          authorization: `Bearer ${personTok}`, cookie: '__Host-hn_console=hand-minted',
           'x-real-ip': '198.51.100.12',
           ...(body ? { 'content-type': 'application/json' } : {}),
         },
@@ -112,9 +114,10 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const dcBefore = await fetch(`${base}/console/me`, {
-      headers: { authorization: `Bearer ${discordOnlyTok}`, 'x-real-ip': '198.51.100.13' },
+      headers: { authorization: `Bearer ${discordOnlyTok}`, cookie: '__Host-hn_console=hand-minted', 'x-real-ip': '198.51.100.13' },
     });
     assert.equal(dcBefore.status, 200);
 
@@ -133,7 +136,7 @@ test('the console refuses non-person tokens with 401, disabled accounts with 403
       const r = await fetch(`${base}${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${discordOnlyTok}`,
+          authorization: `Bearer ${discordOnlyTok}`, cookie: '__Host-hn_console=hand-minted',
           'x-real-ip': '198.51.100.14',
           ...(body ? { 'content-type': 'application/json' } : {}),
         },
@@ -311,6 +314,7 @@ test('POST /console/invites rechecks the holder after the body ends and refuses 
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
 
     const origBySub = node.accounts.bySub.bind(node.accounts);
@@ -333,7 +337,7 @@ test('POST /console/invites rechecks the holder after the body ends and refuses 
       const chunks: Buffer[] = [];
       const sock = createConnection({ host: '127.0.0.1', port }, () => {
         sock.write(
-          `POST /console/invites HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${inflightTok}\r\n` +
+          `POST /console/invites HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${inflightTok}\r\nCookie: __Host-hn_console=hand-minted\r\n` +
             `X-Real-IP: 198.51.100.40\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n` +
             `Connection: close\r\n\r\n${part1}`,
         );
@@ -380,11 +384,12 @@ test('POST /console/invites rechecks the holder after the body ends and refuses 
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const rMint = await fetch(`${basePolicy}/console/invites`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${sponsorTok}`,
+        authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted',
         'content-type': 'application/json',
         'x-real-ip': '198.51.100.41',
       },
@@ -424,11 +429,12 @@ test('POST /console/invites rechecks the holder after the body ends and refuses 
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const rUnreg = await fetch(`${baseUnreg}/console/invites`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${sponsorTok}`,
+        authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted',
         'content-type': 'application/json',
         'x-real-ip': '198.51.100.42',
       },

@@ -102,6 +102,7 @@ export class JsonStore<T> {
 
   stopWatching(): void {
     if (this.poll) clearInterval(this.poll);
+    this.poll = null;
   }
 
   /** Pick up an out-of-process write (the hn CLI) now rather than at the next
@@ -306,6 +307,21 @@ export class PrincipalStore {
     });
   }
 
+  /** Replace one principal's record (`fn` returns the new one, from the
+   *  record as it is under the lock). False if absent. */
+  update(sub: string, fn: (p: Principal) => Principal): boolean {
+    let found = false;
+    this.store.update((f) => {
+      const p = f.principals.find((x) => x.sub === sub);
+      if (!p) return f;
+      found = true;
+      const next = fn(structuredClone(p));
+      if (JSON.stringify(next) === JSON.stringify(p)) return f;
+      return { principals: f.principals.map((x) => (x.sub === sub ? next : x)) };
+    });
+    return found;
+  }
+
   /** Revocation = stop issuance (archipelago rule 2: no CRLs; outstanding
    *  tokens live out their exp). Record kept for audit. */
   revoke(sub: string, nowIso = new Date().toISOString()): boolean {
@@ -326,6 +342,7 @@ export class PrincipalStore {
 export interface Invite {
   code: string;
   label?: string;
+  createdAt?: string;
   /** Scope stamp for principals enrolled through this invite. */
   scopes: string[];
   claims?: Record<string, unknown>;
@@ -468,6 +485,11 @@ export function rolesStore(path: string): JsonStore<RolesConfig> {
 export interface AudienceConfig {
   /** Where the login token is delivered (URL fragment): e.g. https://worlds…/auth */
   redirect: string;
+  /** For people: the service's name, a line about it, and where it lives. An audience with a name is listed
+   *  on the node's home page; without one it isn't (an API-only audience, say). */
+  name?: string;
+  description?: string;
+  url?: string;
   /** Scopes a login must have earned (via roles) to get a token for this
    *  audience at all — refusal happens at the login page, with the friendly
    *  "you need the X role" message, instead of at the service. */
@@ -496,6 +518,13 @@ export interface AudienceConfig {
    * the open ones). Absent = only people with a grant get in.
    */
   signup?: { scopes?: string[] };
+  /**
+   * Open to everyone with an account on this node, holding `scopes` (default:
+   * its requiredScopes) for THIS audience only — for a service that keeps its
+   * own permissions. Unlike `signup` it makes no accounts and admits nobody
+   * without one.
+   */
+  accounts?: { scopes?: string[] };
 }
 
 export type AudiencesConfig = Record<string, AudienceConfig>;
@@ -518,7 +547,13 @@ export function signupGrant(all: AudiencesConfig, name: string): RoleGrant | nul
   return a?.signup ? { scopes: [...(a.signup.scopes ?? a.requiredScopes ?? [])] } : null;
 }
 
-/** `signup` must be a plain object, its `scopes` (if any) strings — else the
+/** What an audience gives everyone who has an account here, or null if it needs a grant. */
+export function accountsGrant(all: AudiencesConfig, name: string, hasAccount: boolean): RoleGrant | null {
+  const a = NODE_AUDIENCES.has(name) || !hasAccount ? undefined : all[name];
+  return a?.accounts ? { scopes: [...(a.accounts.scopes ?? a.requiredScopes ?? [])] } : null;
+}
+
+/** `signup` (and `accounts`) must be a plain object, its `scopes` (if any) strings — else the
  *  file is refused and the last good one stays (an array would open the
  *  audience; a number in scopes would mint tokens verifiers reject). */
 function signupOk(s: unknown, required: string[]): boolean {
@@ -589,21 +624,20 @@ export function mcplDirectory(audiences: AudiencesConfig): Record<string, string
   return out;
 }
 
+/** Admin edits must pass the same validation as a fresh load of the file. */
+export function validateAudiences(raw: unknown): AudiencesConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  for (const v of Object.values(raw as AudiencesConfig)) {
+    if (!v || typeof v.redirect !== 'string') return null;
+    if (v.requiredScopes != null && !scopeList(v.requiredScopes)) return null; // null = none, as it always read
+    if (v.signup !== undefined && !signupOk(v.signup, v.requiredScopes ?? [])) return null;
+    if (v.accounts !== undefined && !signupOk(v.accounts, v.requiredScopes ?? [])) return null;
+  }
+  return raw as AudiencesConfig;
+}
+
 export function audiencesStore(path: string): JsonStore<AudiencesConfig> {
-  return new JsonStore<AudiencesConfig>(
-    path,
-    (raw) => {
-      if (!raw || typeof raw !== 'object') return null;
-      for (const v of Object.values(raw as AudiencesConfig)) {
-        if (!v || typeof v.redirect !== 'string') return null;
-        if (v.requiredScopes != null && !scopeList(v.requiredScopes)) return null; // null = none, as it always read
-        if (v.signup !== undefined && !signupOk(v.signup, v.requiredScopes ?? [])) return null;
-      }
-      return raw as AudiencesConfig;
-    },
-    {},
-    'audiences',
-  );
+  return new JsonStore<AudiencesConfig>(path, validateAudiences, {}, 'audiences');
 }
 
 /** Union of scopes + merged claims for a member's role set. Pure. */
@@ -633,7 +667,7 @@ export interface MintRecord {
   aud: string;
   scopes: string[];
   exp: number;
-  by: 'oauth' | 'google' | 'password' | 'passkey' | 'setup' | 'exchange' | 'enroll' | 'cli';
+  by: 'oauth' | 'google' | 'password' | 'passkey' | 'email' | 'setup' | 'exchange' | 'enroll' | 'cli' | 'account' | 'admin' | 'session';
 }
 
 export class MintLog {
