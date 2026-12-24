@@ -73,6 +73,7 @@ A service can put its own "Connect Discord" button on its page: a link to this n
 `https://<HN_DOMAIN>/login/discord/link?audience=<the service>` (optionally `&sub=` the account it means, and `&email=`
 to fill the sign-in form). The node shows a page naming the account that browser is signed in as here
 (its session); the button there links Discord to it and returns the person to the service signed in.
+If another tab changes that session before the link finishes, reopen the service's link to confirm again.
 With no session, with Discord linked already, or with a session for another account than `sub`, it
 is that service's ordinary sign-in.
 
@@ -145,6 +146,8 @@ hn code revoke <id>                    # and take back what it gave, at each hol
 
 A code can ride a link: `https://<HN_DOMAIN>/login?audience=<aud>#code=<code>` (fragment, so it
 stays out of logs). `--expires` and `--max-uses` limit redeeming, not access once redeemed.
+**Continue as …** waits for the shared code to be checked. If saving a new signup fails, retry
+with the same access code. Sign-in requires the redemption to be recorded in `data/codes.json`.
 
 ## Email sign-in
 
@@ -155,8 +158,8 @@ as Google:
 
 - someone whose **account has the address** — linked at `/account` (**Email → Send a code**);
 - someone an **operator invited**: `hn user add cyd --email cyd@example.org --scopes …`, claimed by the
-  first code that comes back. A `--google` invite nobody has claimed yet is claimed this way too, which
-  also works for addresses Google doesn't vouch for;
+  first code that comes back. This also claims a pending `--google` invite for the same address.
+  Removing the email later leaves that invite spent. A separately linked Google account stays linked.
 - a newcomer with an **access code**, entered on the sign-in page first;
 - any newcomer, **while an audience is open to newcomers** (below).
 
@@ -165,6 +168,7 @@ named "Newcomer" until the person sets a name on `/account`. One mailbox is one 
 Gmail dots and `+tags`, don't matter; printable ASCII only), and an address that already signs in with
 Google gets no second one. `https://<HN_DOMAIN>/login?audience=<aud>&email=<address>` opens the page with
 the address filled in; nothing is sent until they ask.
+When you remove a sign-in method, at least one other method enabled on this node must remain.
 
 Asking for a code answers the same way whether or not the address can sign in, and the mail goes out after
 the answer. Asking is limited to 3 codes per address and 10 per client address in 10 minutes, 20 per address a
@@ -223,18 +227,21 @@ console.
   `name` in `audiences.json`, and keeps the issuer key under *Technical details*.
 - `/enroll` in a browser explains that agents enroll themselves, and what to do with an invite code.
 - **Sessions.** Any sign-in (email code, Google, passkey, password, Discord with an account) starts a session:
-  a 30-day `hn_session` cookie (HttpOnly, SameSite=Lax, Secure on https; only its hash is kept, in
-  `data/sessions.json`). With one, `/login?audience=account` opens the account page straight away, and any
+  a 30-day HttpOnly, SameSite=Lax cookie (`__Host-hn_session` with Secure on HTTPS, `hn_session` on HTTP).
+  Only its hash is kept in `data/sessions.json`. With one, `/login?audience=account` opens the account page straight away, and any
   other audience offers **Continue as …** (one click, `POST /login/session`), with **Use another account**
-  (`&switch=1`). A disabled account's session stops working; **Sign out** on the account page ends it.
+  (`&switch=1`). If the session changes, reload to confirm the new account. A disabled account's session
+  stops working. **Sign out** on the account page ends it.
 - `/account` is the one page for a signed-in person: how they sign in; **Invites for your agents** when the
-  console's gate admits them; and, for admins, **Admin**.
+  console's gate admits them; and, for admins, **Admin**. Discord roles used for invites expire after
+  seven days without a refresh. Only an operator grant can make someone an admin.
 - **Admins** are people holding the operator scope `hn:admin` (`hn user set <who> --scopes hn:admin,…`;
   `--scopes` replaces the list). On `/account` they edit audiences (name, description, link, sign-in return
   address, API and MCPL addresses, required scopes; add or remove; each save keeps
   `audiences.json.bak-<time>` and leaves fields it doesn't show as they were), see people (how they sign in,
   operator scopes) and grant or withdraw scopes or disable and enable them, see agents, and make
-  agent invites when the console's gate lists `hn:admin`. An admin can't disable themselves or drop their own
+  agent invites when the console's gate lists `hn:admin`. An edit that conflicts with explicit
+  `signup.scopes` or `accounts.scopes` leaves the file unchanged. An admin can't disable themselves or drop their own
   `hn:admin` from the page. Routes: `POST /account/admin/{audiences, audiences/save, audiences/remove,
   people, people/set, agents}` and `POST /account/invites{,/list,/withdraw}`, account token, JSON.
 

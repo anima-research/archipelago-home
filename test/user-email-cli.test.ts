@@ -27,6 +27,15 @@ test('hn user add/set --email: no setup link, one account per address, and an em
 
   assert.match(hn('user', 'add', 'cyd2', '--email', 'cy@EXAMPLE.org').out, /already on an account: human:local:cyd/);
   assert.equal(row('cyd2'), undefined);
+  const google = hn('user', 'add', 'cyd2', '--google', 'cy@EXAMPLE.org');
+  assert.notEqual(google.code, 0);
+  assert.match(google.out, /human:local:cyd \(email\)/);
+  assert.equal(row('cyd2'), undefined);
+  assert.equal(hn('user', 'add', 'kim', '--google', 'k.im+notes@gmail.com').code, 0);
+  assert.notEqual(hn('user', 'set', 'kim', '--google', 'CY@example.org').code, 0);
+  assert.notEqual(hn('user', 'set', 'cyd', '--email', 'kim@googlemail.com').code, 0);
+  assert.equal(row('kim').google?.email, 'k.im+notes@gmail.com');
+  assert.equal(row('cyd').email?.address, 'Cy@example.org');
   assert.notEqual(hn('user', 'add', 'bad', '--email', 'nope').code, 0);
 
   assert.equal(hn('user', 'set', 'cyd', '--email', 'cy@new.example').code, 0);

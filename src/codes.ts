@@ -19,7 +19,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { JsonStore, type RoleGrant } from './stores.js';
-import { sha256hex } from './accounts.js';
+import { sha256hex, type HumanAccount } from './accounts.js';
 
 export interface AccessCode {
   /** Public handle: what accounts, logs and the CLI refer to. */
@@ -95,6 +95,24 @@ export class CodeStore {
     return this.all().find((c) => c.id === id);
   }
 
+  private redemption(id: string, sub: string): AccessCode | undefined {
+    const c = this.byId(id);
+    return c?.redeemed.some(r => r.sub === sub) ? c : undefined;
+  }
+
+  /** A new row prepared for an access code isn't an account yet until a
+   * redemption commits. Later revocation removes the grant only. */
+  signupComplete(a: HumanAccount): boolean {
+    return !a.codes?.some(r => r.signup) || a.codes.some(r => this.redemption(r.id, a.sub));
+  }
+
+  /** A reference in accounts.json is only effective after the matching
+   * redemption has committed to codes.json. */
+  redeemedBy(id: string, sub: string): AccessCode | undefined {
+    const c = this.redemption(id, sub);
+    return c?.revoked ? undefined : c;
+  }
+
   /** The code if it can be redeemed now, else why not. Reads only. */
   check(code: string, nowMs = Date.now()): AccessCode | CodeRejection {
     const n = normalizeCode(code);
@@ -106,15 +124,20 @@ export class CodeStore {
 
   /**
    * Redeem for `sub`, under the store lock: counts a use the first time this
-   * sub redeems it; redeeming again is a no-op that still succeeds.
+   * sub redeems it. Save the account reference under this lock, before
+   * spending a use. An account write failure leaves the code untouched.
+   * A failure writing the code leaves an inert reference that a retry can
+   * complete. The lock order is codes, then accounts.
    */
-  redeem(code: string, sub: string, nowMs = Date.now()): AccessCode | CodeRejection {
+  redeem(code: string, sub: string, nowMs = Date.now(), saveReference?: (ref: { id: string; at: string }) => void): AccessCode | CodeRejection {
     const h = sha256hex(normalizeCode(code));
     let out: AccessCode | CodeRejection = 'unknown';
     this.store.update((f) => {
       const c = f.codes.find((x) => x.hash === h);
       if (!c) return f;
-      if (c.redeemed.some((r) => r.sub === sub) && !c.revoked) {
+      const prior = c.redeemed.find((r) => r.sub === sub);
+      if (prior && !c.revoked) {
+        saveReference?.({ id: c.id, at: prior.at });
         out = c;
         return f;
       }
@@ -123,7 +146,9 @@ export class CodeStore {
         out = u;
         return f;
       }
-      const next: AccessCode = { ...c, uses: c.uses + 1, redeemed: [...c.redeemed, { sub, at: new Date(nowMs).toISOString() }] };
+      const at = new Date(nowMs).toISOString();
+      saveReference?.({ id: c.id, at });
+      const next: AccessCode = { ...c, uses: c.uses + 1, redeemed: [...c.redeemed, { sub, at }] };
       out = next;
       return { codes: f.codes.map((x) => (x.id === c.id ? next : x)) };
     });
@@ -156,14 +181,14 @@ export class CodeStore {
   }
 
   /** What the codes an account redeemed grant for this one audience (null = nothing). */
-  grantFor(redeemed: Array<{ id: string }> | undefined, audience: string): RoleGrant | null {
-    if (!redeemed?.length) return null;
+  grantFor(account: Pick<HumanAccount, 'sub' | 'codes'> | undefined, audience: string): RoleGrant | null {
+    if (!account?.codes?.length) return null;
     const scopes = new Set<string>();
     let claims: Record<string, unknown> = {};
     let any = false;
-    for (const r of redeemed) {
-      const c = this.byId(r.id);
-      if (!c || c.revoked || !c.audiences.includes(audience)) continue;
+    for (const r of account.codes) {
+      const c = this.redeemedBy(r.id, account.sub);
+      if (!c || !c.audiences.includes(audience)) continue;
       any = true;
       for (const s of c.scopes) scopes.add(s);
       claims = { ...claims, ...c.claims };

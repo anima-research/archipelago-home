@@ -84,9 +84,9 @@ export interface HumanAccount {
   passkeys?: Passkey[];
   /** WebAuthn user handle (random, base64url) — what a passkey stores as `user.id`. */
   webauthnUserId?: string;
-  /** Access codes this person redeemed (codes.ts): what each grants is read
-   *  live from codes.json, and only for that code's own audiences. */
-  codes?: Array<{ id: string; at: string }>;
+  /** Access code references. A row created for a code (signup) needs a
+   *  committed redemption in codes.json before it can sign in. */
+  codes?: Array<{ id: string; at: string; signup?: true }>;
   /** Operator grant, unioned with whatever Discord grants. */
   scopes?: string[];
   /** Operator restriction: Discord roles (ids) that don't count for this
@@ -105,6 +105,39 @@ export interface HumanAccount {
 
 export interface AccountsFile {
   accounts: HumanAccount[];
+}
+
+/** Knowing a shared address never establishes that two subjects are the same. */
+function mailboxOwners(rows: HumanAccount[], address: string, exceptSub?: string): HumanAccount[] {
+  const key = emailKey(address);
+  return rows.filter(a => a.sub !== exceptSub && (
+    (a.email && emailKey(a.email.address) === key) || (a.google && emailKey(a.google.email) === key)
+  ));
+}
+
+/** Check new assignments under the account lock. Existing rows must stay
+ * readable so an operator can resolve an old collision. Two linked Google
+ * identities can report the same address: their identity is the Google sub. */
+function checkMailboxChanges(rows: HumanAccount[], next: HumanAccount, prior?: HumanAccount): void {
+  if (next.email && next.email.address !== prior?.email?.address &&
+      mailboxOwners(rows, next.email.address, next.sub).length) {
+    throw new Error('that email address is already on another account');
+  }
+  if (next.google?.email && (next.google.email !== prior?.google?.email || next.google.sub !== prior?.google?.sub)) {
+    const key = emailKey(next.google.email);
+    const owners = mailboxOwners(rows, next.google.email, next.sub);
+    if (owners.some(a => !next.google?.sub || !a.google?.sub || (a.email && emailKey(a.email.address) === key))) {
+      throw new Error('that email address is already on another account');
+    }
+  }
+}
+
+/** An invitation claimed via the mailbox is spent. A Google identity
+ * already linked by provider sub remains a separate sign-in method. */
+export function withoutGoogleInvite(a: HumanAccount, address: string): HumanAccount {
+  if (!a.google || a.google.sub || emailKey(a.google.email) !== emailKey(address)) return a;
+  const { google: _invite, ...rest } = a;
+  return rest;
 }
 
 function validateAccounts(raw: unknown): AccountsFile | null {
@@ -216,6 +249,9 @@ export class AccountStore {
   byGoogle(sub: string): HumanAccount | undefined {
     return this.all().find((a) => a.google?.sub === sub);
   }
+  usingAddress(address: string, exceptSub?: string): HumanAccount[] {
+    return mailboxOwners(this.all(), address, exceptSub);
+  }
   /** A row whose linked Google account last reported this address. */
   byGoogleAddress(email: string): HumanAccount | undefined {
     const k = emailKey(email);
@@ -251,6 +287,7 @@ export class AccountStore {
   add(a: HumanAccount): HumanAccount {
     this.store.update((f) => {
       if (f.accounts.some((x) => x.sub === a.sub)) throw new Error(`account ${a.sub} exists`);
+      checkMailboxChanges(f.accounts, a);
       return checked({ accounts: [...f.accounts, a] });
     });
     return a;
@@ -269,6 +306,7 @@ export class AccountStore {
       if (!cur) return f;
       next = fn(structuredClone(cur));
       if (JSON.stringify(next) === JSON.stringify(cur)) return f; // unchanged: no write
+      checkMailboxChanges(f.accounts, next, cur);
       return checked({ accounts: f.accounts.map((a) => (a.sub === sub ? next! : a)) });
     });
     return next;
@@ -474,8 +512,11 @@ export function nameProblem(raw: unknown, accounts: AccountStore, takenElsewhere
   return null;
 }
 
-/** Login methods still standing — an account must always keep one. (An
- *  unclaimed Google invite counts: it is how that person gets in.) */
-export function loginMethods(a: HumanAccount): number {
-  return (a.password ? 1 : 0) + (a.passkeys?.length ?? 0) + (a.discord ? 1 : 0) + (a.google ? 1 : 0) + (a.email ? 1 : 0);
+/** Count only methods this node can actually use. Email can also claim an
+ * unclaimed Google invitation on a row that has no email method yet. */
+export function loginMethods(a: HumanAccount, enabled = { discord: true, google: true, email: true }): number {
+  const emailInvite = a.google && !a.google.sub && !a.email && !a.sub.startsWith('human:google:');
+  return (a.password && a.username ? 1 : 0) + (a.passkeys?.length ?? 0)
+    + (enabled.discord && a.discord ? 1 : 0) + (enabled.google && a.google ? 1 : 0)
+    + (enabled.email && (a.email || emailInvite) ? 1 : 0);
 }

@@ -11,6 +11,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { HomeNode } from '../src/server.js';
+import { loginPage } from '../src/pages.js';
+
+/** The generated shell has one inline script with a nonce. */
+function pageScript(html: string): string {
+  const tag = html.indexOf('<script nonce="');
+  const start = html.indexOf('>', tag);
+  const end = html.indexOf('</script>', start);
+  assert.ok(tag >= 0 && start > tag && end > start);
+  return html.slice(start + 1, end);
+}
 
 function makeNode(iss = 'id.test') {
   const dir = mkdtempSync(join(tmpdir(), 'hn-acct-page-'));
@@ -60,7 +70,7 @@ test('the account page’s script escapes every field it renders: the person’s
   } finally {
     node.stop();
   }
-  const script = /<script[^>]*>([\s\S]*?)<\/script>/.exec(html)![1]!;
+  const script = pageScript(html);
 
   // Every string is hostile, and names its own field so a miss says which.
   const seen: string[] = [];
@@ -110,3 +120,39 @@ test('the account page’s script escapes every field it renders: the person’s
   const missing = seen.filter((f) => !shown.includes(`&lt;i data-x=&quot;${f}&quot;&gt;&#39;&amp;`));
   assert.deepEqual(missing, [], 'fields this test meant to see rendered');
 });
+
+for (const valid of [true, false]) {
+  test(`Continue waits for a shared access code (${valid ? 'accepted' : 'refused'})`, async () => {
+    const html = loginPage({
+      iss: 'id.test', site: {}, audience: 'docs', continueAs: 'Ada', state: 'pending',
+      nonce: 'test', email: true, discord: false, google: false,
+    });
+    assert.ok(html.includes('id="code-ok"'));
+    assert.ok(html.indexOf('id="code-ok"') < html.indexOf('id="step1" hidden'));
+    const els = new Map<string, any>();
+    const el = (id: string) => {
+      if (!els.has(id)) els.set(id, { focus() {}, hidden: false });
+      return els.get(id)!;
+    };
+    let resolve!: () => void;
+    const checked = new Promise<void>(r => { resolve = r; });
+    const paths: string[] = [];
+    vm.runInNewContext(pageScript(html), {
+      URLSearchParams, window: {}, navigator: {}, document: { getElementById: el, querySelectorAll: () => [] },
+      history: { replaceState() {} }, location: { hash: '#code=team', assign() {} },
+      fetch: async (path: string) => {
+        paths.push(path);
+        if (path === '/login/code') await checked;
+        return { status: valid ? 200 : 400, json: async () => valid ? { label: 'Team', audiences: ['docs'] } : { error: 'invalid code' } };
+      },
+    });
+    const click = el('cont-go').onclick();
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(paths, ['/login/code']);
+    resolve();
+    await click;
+    assert.deepEqual(paths, valid ? ['/login/code', '/login/session'] : ['/login/code']);
+    if (!valid) assert.equal(el('cont-go').disabled, false);
+    assert.equal(el('switch-account').hash, 'code=team');
+  });
+}

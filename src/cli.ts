@@ -33,7 +33,7 @@ import { audiencesStore, InviteStore, MintLog, PrincipalStore, type Principal } 
 import { CodeStore } from './codes.js';
 import { usableEmail } from './email.js';
 import { configFromEnv, HomeNode, type ServerConfig } from './server.js';
-import { AccountStore, displayName, newSetupCode, normalizeUsername, usernameProblem, type HumanAccount } from './accounts.js';
+import { AccountStore, displayName, newSetupCode, normalizeUsername, usernameProblem, withoutGoogleInvite, type HumanAccount } from './accounts.js';
 import { emailKey, looksLikeEmail } from './google.js';
 
 function flags(args: string[]): { flag: Map<string, string>; pos: string[] } {
@@ -243,7 +243,7 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
     if (v === 'none') return null;
     if (!looksLikeEmail(v)) die(`--google wants an email address (or "none"), got "${v}"`);
     const k = emailKey(v);
-    const clashes = accounts.all().filter((x) => x.sub !== forSub && x.google && emailKey(x.google.email) === k);
+    const clashes = accounts.usingAddress(v, forSub);
     if (clashes.length) {
       // Someone who signed up by signing in already has an account: the
       // operator gives THAT one access, knowingly (an address can change
@@ -257,16 +257,17 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
           (clash.scopes?.length ? `; holds ${clash.scopes.join(',')}` : '') +
           (clash.withhold?.length ? `; withheld: ${clash.withhold.join(',')}` : '') +
           (clash.ignoreRoles?.length ? `; roles set aside: ${clash.ignoreRoles.join(',')}` : '');
-        return `  ${clash.sub}${clash.google?.sub ? ' (linked)' : ' (invited)'}` +
-          (signedUpRow(clash) ? ` — signed up by signing in ("${displayName(clash)}", ${clash.notes ?? 'no notes'}, Google linked ${clash.google!.linkedAt?.slice(0, 10) ?? '?'})` : '') +
+        const byEmail = clash.email && emailKey(clash.email.address) === k;
+        return `  ${clash.sub}${byEmail ? ' (email)' : clash.google?.sub ? ' (linked)' : ' (invited)'}` +
+          (!byEmail && signedUpRow(clash) ? ` — signed up by signing in ("${displayName(clash)}", ${clash.notes ?? 'no notes'}, Google linked ${clash.google!.linkedAt?.slice(0, 10) ?? '?'})` : '') +
           state +
           `. If it's the person: ${clash.disabled ? `hn user enable ${who} && ` : ''}hn user set ${who} --scopes … (replaces the list)`;
       });
-      const reported = clashes.some((c) => c.google?.sub);
+      const reported = clashes.some((c) => c.google?.sub && emailKey(c.google.email) === k);
       die(
         `${v} is already on ${clashes.length === 1 ? 'an account' : `${clashes.length} accounts`}:\n${lines.join('\n')}` +
           (reported && !gmail ? `\n  (an address outside Gmail is only what that Google account reported — Google vouches for it only on a Workspace domain; matching it is not the check)` : '') +
-          `\n  If it isn't them: hn user add ${rawName ?? '<name>'} --scopes … (no --google) and send the setup link — they can link Google after.`,
+          `\n  If it isn't them: hn user add ${rawName ?? '<name>'} --scopes … (no --google) and send the setup link.`,
       );
     }
     return { email: v.trim() };
@@ -278,8 +279,7 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
     if (v === undefined) return undefined;
     if (v === 'none') return null;
     if (!usableEmail(v)) die(`--email wants an email address (or "none"), got "${v}"`);
-    const k = emailKey(v);
-    const clash = accounts.all().find((x) => x.sub !== forSub && ((x.email && emailKey(x.email.address) === k) || (x.google && emailKey(x.google.email) === k)));
+    const [clash] = accounts.usingAddress(v, forSub);
     if (clash) die(`${v} is already on an account: ${clash.sub} ("${displayName(clash)}"). If it's the person: hn user set ${clash.username ?? clash.sub} --scopes … (replaces the list)`);
     return { address: v };
   };
@@ -370,8 +370,11 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
       const email = emailFlag(a.sub);
       if (google !== undefined && a.google?.sub) console.error(`[hn] note: replacing the linked Google account (${a.google.email}) on ${a.sub}`);
       const next = accounts.update(a.sub, (x) => {
+        // Retire an old same-address invitation when replacing or
+        // removing email, unless this command explicitly sets Google.
+        const current = x.email && email !== undefined && google === undefined ? withoutGoogleInvite(x, x.email.address) : x;
         const n: HumanAccount = {
-          ...x,
+          ...current,
           ...(scopesFlag ? { scopes: scopesFlag } : {}),
           ...(flag.get('name') ? { name: flag.get('name')!.slice(0, 32) } : {}),
           ...(tier ? { claims: { ...x.claims, tier } } : {}),

@@ -245,7 +245,9 @@ test('link an address under sign-in settings, sign in with it, remove it — but
   await settle();
   // a link code signs nobody in
   assert.equal((await post('/login/email/finish', { state: await loginState('docs'), email, code: lastCode(email) })).status, 401);
-  assert.equal((await post('/account/email/finish', { email, code: 'x' }, { token })).status, 401);
+  const typo = await post('/account/email/finish', { email, code: 'x' }, { token });
+  assert.equal(typo.status, 400, '401 would clear the account page credential');
+  assert.match(typo.body.error, /wrong or expired code/);
   const fin = await post('/account/email/finish', { email, code: lastCode(email) }, { token });
   assert.equal(fin.status, 200, JSON.stringify(fin.body));
   assert.equal(fin.body.email.address, 'd***@example.org');
@@ -261,6 +263,9 @@ test('link an address under sign-in settings, sign in with it, remove it — but
   const last = await post('/account/email/unlink', {}, { token: eve });
   assert.equal(last.status, 400);
   assert.match(last.body.error, /only way/);
+  closed.accounts.update('human:local:eve', a => ({ ...a, google: { sub: 'g-eve', email: 'eve@example.org' } }));
+  assert.equal((await post('/account/email/unlink', {}, { token: eve })).status, 400, 'Google sign-in is off here');
+  assert.equal(closed.accounts.byUsername('eve')!.email!.address, 'eve@example.org');
 });
 
 test('the sign-in page: the method, its prefill, and the newcomers’ hint only where one can sign up', async () => {
@@ -290,3 +295,99 @@ test('no EMAIL_PROVIDER: the method is hidden and its routes are off; a half-set
   assert.throws(() => makeNode({ email: false, cfg: { emailProvider: 'resend' } }), /RESEND_API_KEY/);
   assert.throws(() => makeNode({ email: false, cfg: { emailProvider: 'log' } }), /not for a public https/);
 });
+
+test('claiming a Google invitation by email consumes it, and unlinking cannot revive it', async () => {
+  const email = 'claim@example.org';
+  local(closed, 'claim', { google: { email }, password: await hashPassword('a password for claim') });
+  const login = await emailLogin(email, 'account');
+  assert.equal(login.status, 200);
+  assert.equal(closed.accounts.byGoogleInvite(email), undefined);
+  const token = rawToken(login.body.redirect);
+  assert.equal((await post('/account/email/unlink', {}, { token })).status, 200);
+  assert.equal(closed.accounts.byEmail(email), undefined);
+  const sent = mailTo(email).length;
+  await post('/login/email/begin', { state: await loginState('account'), email });
+  await settle();
+  assert.equal(mailTo(email).length, sent, 'closed node no longer offers this address a sign-in');
+});
+
+test('an email link cannot take another account’s Google address, and removing email preserves a real Google link', async () => {
+  const email = 'keeper@gmail.com';
+  const password = 'the common fixture password';
+  local(closed, 'keeper', { google: { email, sub: 'g-keeper' }, password: await hashPassword(password) });
+  local(closed, 'visitor', { password: await hashPassword(password) });
+  for (const username of ['visitor', 'keeper']) {
+    const login = await post('/login/password', { state: await loginState('account'), username, password });
+    const token = rawToken(login.body.redirect);
+    const alias = 'kee.per+hello@googlemail.com';
+    assert.equal((await post('/account/email/begin', { email: alias }, { token })).status, 200);
+    await settle();
+    const finish = await post('/account/email/finish', { email: alias, code: lastCode(alias) }, { token });
+    if (username === 'visitor') {
+      assert.equal(finish.status, 409);
+      assert.equal(closed.accounts.byEmail(email), undefined);
+    } else {
+      assert.equal(finish.status, 200);
+      assert.equal((await post('/account/email/unlink', {}, { token })).status, 200);
+      assert.equal(closed.accounts.byGoogle('g-keeper')?.username, username);
+    }
+  }
+});
+
+for (const failure of ['account', 'code']) {
+  test(`one-use email signup can retry a failed ${failure} write without a lost use or an uncommitted grant`, async () => {
+    const node = makeNode();
+    const b = `http://127.0.0.1:${await node.start()}`;
+    try {
+      const email = `retry-${failure}@example.org`;
+      const { code, record } = node.codes.add({ audiences: ['docs'], scopes: ['docs:use'], label: 'one seat', maxUses: 1 });
+      const state = await loginState('docs', b);
+      assert.equal((await post('/login/code', { state, code }, { b })).status, 200);
+      assert.equal((await post('/login/email/begin', { state, email }, { b })).status, 200);
+      await settle();
+      const body = { state, email, code: lastCode(email) };
+      const store = ((failure === 'account' ? node.accounts : node.codes) as unknown as { store: { set(v: unknown): void } }).store;
+      const original = store.set;
+      store.set = () => { throw new Error('temporary write failure'); };
+      try {
+        assert.equal((await post('/login/email/finish', body, { b })).status, 409);
+      } finally {
+        store.set = original;
+      }
+      assert.equal(node.codes.byId(record.id)!.uses, 0);
+      const pending = node.accounts.byEmail(email);
+      if (failure === 'account') assert.equal(pending, undefined);
+      else {
+        assert.ok(pending, 'the first write saved a stable subject');
+        assert.equal(node.codes.grantFor(pending, 'docs'), null);
+        // A fresh process must not treat that row as a completed signup.
+        node.audiences.set({ ...node.audiences.get(), members: { redirect: 'https://members.test/auth', accounts: {} } });
+        const reopened = new HomeNode(node.cfg, { email: sender });
+        const other = `http://127.0.0.1:${await reopened.start()}`;
+        try {
+          assert.equal((await emailLogin(email, 'members', { b: other })).status, 403);
+          assert.equal((await emailLogin(email, 'account', { b: other })).status, 403);
+        } finally {
+          reopened.stop();
+        }
+      }
+      const retry = await post('/login/email/finish', body, { b });
+      assert.equal(retry.status, 200);
+      const account = node.accounts.byEmail(email)!;
+      if (pending) assert.equal(account.sub, pending.sub);
+      assert.deepEqual(tokenFrom(retry.body.redirect, 'docs', node).scopes, ['docs:use']);
+      assert.equal(node.accounts.all().length, 1);
+      assert.equal(account.codes?.length, 1);
+      const saved = node.codes.byId(record.id)!;
+      assert.equal(saved.uses, 1);
+      assert.deepEqual(saved.redeemed.map(r => r.sub), [account.sub]);
+      if (pending) {
+        node.codes.set(record.id, { revoked: true });
+        assert.equal((await emailLogin(email, 'members', { b })).status, 200, 'revoking access does not undo a completed signup');
+        assert.equal((await emailLogin(email, 'docs', { b })).status, 403);
+      }
+    } finally {
+      node.stop();
+    }
+  });
+}

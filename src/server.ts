@@ -67,6 +67,7 @@ export function configFromEnv(env = process.env): ServerConfig {
     publicUrl: env.HN_PUBLIC_URL ?? `https://${iss}`,
     bind: env.HN_BIND ?? '127.0.0.1',
     port: Number(env.HN_PORT ?? 7360),
+    clientIpHeader: env.HN_CLIENT_IP_HEADER?.trim().toLowerCase() || undefined,
     dataDir: env.HN_DATA_DIR ?? 'data',
     configDir: env.HN_CONFIG_DIR ?? 'config',
     discordClientId: env.DISCORD_CLIENT_ID,
@@ -186,7 +187,7 @@ export class HomeNode {
 
   /** Resolves with the bound port (useful with port 0 in tests). */
   start(): Promise<number> {
-    for (const s of [this.principals, this.invites, this.roles, this.audiences, this.site, this.invitePolicy, this.accounts, this.codes]) s.startWatching();
+    for (const s of this.watchedStores()) s.startWatching();
     return new Promise((resolve) =>
       this.server.listen(this.cfg.port, this.cfg.bind, () => {
         const addr = this.server.address();
@@ -203,13 +204,11 @@ export class HomeNode {
 
   stop(): void {
     this.server.close();
-    this.principals.stopWatching();
-    this.invites.stopWatching();
-    this.roles.stopWatching();
-    this.audiences.stopWatching();
-    this.invitePolicy.stopWatching();
-    this.accounts.stopWatching();
-    this.codes.stopWatching();
+    for (const s of this.watchedStores()) s.stopWatching();
+  }
+
+  private watchedStores() {
+    return [this.principals, this.invites, this.roles, this.audiences, this.site, this.invitePolicy, this.accounts, this.codes];
   }
 
   // ── routing ──

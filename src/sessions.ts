@@ -58,7 +58,7 @@ export class SessionStore {
   find(value: string, nowMs = Date.now()): Session | undefined {
     if (!value) return undefined;
     const id = hash(value);
-    return this.store.get().sessions.find((s) => s.id === id && Date.parse(s.expiresAt) > nowMs);
+    return this.all().find((s) => s.id === id && Date.parse(s.expiresAt) > nowMs);
   }
 
   /** Ends the session behind a cookie value. */
@@ -69,6 +69,7 @@ export class SessionStore {
   }
 
   all(): Session[] {
+    this.store.refresh(); // another process may have signed this browser out
     return this.store.get().sessions;
   }
 }

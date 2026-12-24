@@ -497,6 +497,9 @@ test('can’t remove the last way in', async () => {
   const rm = await post('/account/passkeys/remove', { id }, tok);
   assert.equal(rm.status, 400);
   assert.match(rm.body.error, /only way/);
+  node.accounts.update('human:local:gail', a => ({ ...a, email: { address: 'gail@example.org' } }));
+  assert.equal((await post('/account/passkeys/remove', { id }, tok)).status, 400, 'email sign-in is off on this node');
+  assert.equal(node.accounts.byUsername('gail')!.passkeys!.length, 1);
 });
 
 test('with a bot token, password logins re-check Discord roles live', async () => {
@@ -688,7 +691,7 @@ test('codes: a newcomer signs up with Google + a code; the code opens ONLY its o
   googleUser = { sub: 'g-new-0', email: 'newcomer0@gmail.com', email_verified: true };
   assert.equal((await googleLogin('ranker')).status, 403);
   assert.equal(node.accounts.bySub('human:google:g-new-0')!.scopes, undefined);
-  // a Google account never seen before, with the code: signUp() makes its row
+  // a Google account never seen before, with the code: redemption makes its row
   googleUser = { sub: 'g-new', email: 'newcomer@gmail.com', email_verified: true, name: 'New Comer' };
   assert.equal(node.accounts.bySub('human:google:g-new'), undefined);
   const { code: c, cb } = await withCode('ranker', code.toUpperCase().replace(/-/g, ' '), 'google'); // typed sloppily: still the code

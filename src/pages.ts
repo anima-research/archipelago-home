@@ -67,11 +67,12 @@ export function loginPage(o: {
 <h1>Sign in</h1>
 <p class="dim">to continue to <b>${esc(target)}</b></p>
 <p id="err" class="err" role="alert"></p>
+<p id="code-ok" class="ok" role="status" hidden></p>
 ${o.continueAs ? `<div class="card" id="cont">
   <p class="dim small">You're signed in here as</p>
   <p><b>${esc(o.continueAs)}</b></p>
   <button id="cont-go" class="btn primary block" type="button">Continue as ${esc(o.continueAs)}</button>
-  <p class="small"><a href="/login?audience=${encodeURIComponent(o.audience)}&amp;switch=1">Use another account</a></p>
+  <p class="small"><a id="switch-account" href="/login?audience=${encodeURIComponent(o.audience)}&amp;switch=1">Use another account</a></p>
 </div>` : ''}
 <section id="step1"${o.continueAs ? ' hidden' : ''}>
   ${o.discord ? `<a class="btn discord block" href="/login/discord?state=${encodeURIComponent(o.state)}">Continue with Discord</a>` : ''}
@@ -92,7 +93,6 @@ ${o.continueAs ? `<div class="card" id="cont">
     <button class="btn block" type="submit">Email me a sign-in code</button>
     <p class="dim small">No password needed: a code is sent to you.</p>
   </form>` : ''}
-  <p id="code-ok" class="ok" role="status" hidden></p>
   <details id="code-box" style="margin-top:1rem">
     <summary class="dim small" style="cursor:pointer">Have an access code?</summary>
     <form id="cf" class="row" novalidate style="margin-top:.5rem">
@@ -141,7 +141,8 @@ const busy = (form, on) => form.querySelectorAll('button,input').forEach((e) => 
 const go = (r) => { if (r.body && r.body.redirect) { location.assign(r.body.redirect); return true; } return false; };
 if ($('cont-go')) $('cont-go').onclick = async () => {
   err(''); $('cont-go').disabled = true;
-  const r = await post('/login/session', { state: S.state });
+  if (!(await codeGate())) { $('cont-go').disabled = false; return; }
+  const r = await post('/login/session', { state: S.state }).catch(() => ({ body: { error: 'Network error.' } }));
   if (go(r)) return;
   $('cont-go').disabled = false;
   err(r.body.error || 'That didn’t work.');
@@ -208,7 +209,11 @@ async function checkCode(code) {
 $('cf').onsubmit = (e) => { e.preventDefault(); const c = $('code').value.trim(); if (c) useCode(c); else err('Enter the code.'); };
 // A shared link can carry the code in its fragment: /login?audience=…#code=…
 const hashCode = new URLSearchParams(location.hash.slice(1)).get('code');
-if (hashCode) { history.replaceState(null, '', location.pathname + location.search); $('code-box').open = true; $('code').value = hashCode; useCode(hashCode); }
+if (hashCode) {
+  history.replaceState(null, '', location.pathname + location.search);
+  if ($('switch-account')) $('switch-account').hash = 'code=' + encodeURIComponent(hashCode);
+  $('code-box').open = true; $('code').value = hashCode; useCode(hashCode);
+}
 
 async function passkey(mode) {
   if (conditional) { conditional.abort(); conditional = null; }
@@ -272,7 +277,7 @@ if ($('em')) {
 // ── /login/discord/link: a service's "Connect Discord", asked here first ──
 
 /** Which account here the Discord account is about to be connected to, and the button that does it. */
-export function discordConnectPage(o: PageSite & { name: string; audience: string; audienceName?: string; other: string; nonce: string }): string {
+export function discordConnectPage(o: PageSite & { name: string; audience: string; confirmation: string; audienceName?: string; other: string; nonce: string }): string {
   const target = AUDIENCE_LABEL[o.audience] ?? o.audienceName ?? o.audience;
   const body = `
 <h1>Connect Discord</h1>
@@ -286,10 +291,10 @@ export function discordConnectPage(o: PageSite & { name: string; audience: strin
   <p class="small"><a href="${esc(o.other)}">Use another account</a></p>
 </div>`;
   const script = `
-const S = ${scriptJson({ audience: o.audience })};
+const S = ${scriptJson({ audience: o.audience, confirmation: o.confirmation })};
 $('go').onclick = async () => {
   $('err').textContent = ''; $('go').disabled = true;
-  const r = await post('/login/discord/link', { audience: S.audience });
+  const r = await post('/login/discord/link', S).catch(() => ({ body: { error: 'Network error.' } }));
   if (r.body && r.body.url) return location.assign(r.body.url);
   $('go').disabled = false;
   $('err').textContent = r.body.error || 'That didn’t work.';

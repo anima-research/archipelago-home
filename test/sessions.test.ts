@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HomeNode } from '../src/server.js';
+import { SessionStore } from '../src/sessions.js';
 import { cookieHeader, SESSION } from './helpers/cookies.js';
 import { hashPassword } from '../src/accounts.js';
 import { verifyToken } from '../src/token.js';
@@ -89,6 +90,36 @@ test('with a session: the account page opens straight away; another service is o
 test('signing in to the account page keeps both cookies: the session and the page’s own', async () => {
   const r = await signInWithPassword('account');
   assert.deepEqual(r.setCookie.map((c) => c.split('=')[0]).sort(), ['__Host-hn_account', '__Host-hn_session']);
+  const page = r.setCookie.find(c => c.startsWith('__Host-hn_account='))!;
+  assert.equal(page.split(';')[0], '__Host-hn_account=' + tokenIn(r.body.redirect, 'account').jti);
+  assert.match(page, /; HttpOnly; SameSite=Strict; Secure$/);
+  assert.ok(!r.setCookie.join('').includes(r.body.redirect.split('#token=')[1]));
+});
+
+test('Continue as is bound to the account and the exact session that saw the page', async () => {
+  const ada = await signInWithPassword('shop');
+  const first = ada.setCookie.find(x => x.startsWith(SESSION))!.split(';')[0]!;
+  const page = await get('/login?audience=shop', first);
+  assert.match(page.text, /Continue as Ada/);
+  const state = stateOf(page.text);
+  node.accounts.add({ sub: 'human:local:bea', username: 'bea', scopes: ['members:member'], createdAt: '' });
+  for (const sub of ['human:local:bea', 'human:local:ada']) {
+    const cookie = SESSION + node.sessions.create(sub, 'test').value;
+    const r = await post('/login/session', { state }, { cookie });
+    assert.equal(r.status, 409);
+    assert.equal(r.body.redirect, undefined);
+  }
+  const other = stateOf((await get('/login?audience=shop&switch=1', first)).text);
+  assert.equal((await post('/login/session', { state: other }, { cookie: first })).status, 409);
+});
+
+test('a confirmation also sees a sign-out saved by a second process', async () => {
+  const { value } = node.sessions.create('human:local:ada', 'test');
+  const cookie = SESSION + value;
+  const state = stateOf((await get('/login?audience=shop', cookie)).text);
+  new SessionStore(join(dir, 'sessions.json')).end(value);
+  assert.equal((await post('/login/session', { state }, { cookie })).status, 401);
+  assert.equal(node.sessions.find(value), undefined);
 });
 
 test('a disabled account’s session stops working; signing out ends it', async () => {

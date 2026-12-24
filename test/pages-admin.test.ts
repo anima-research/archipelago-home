@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HomeNode } from '../src/server.js';
 import { PageCookies } from './helpers/cookies.js';
-import { hashPassword } from '../src/accounts.js';
+import { DISCORD_SNAPSHOT_MAX_AGE_MS, hashPassword } from '../src/accounts.js';
+import { audiencesStore } from '../src/stores.js';
 
 let node: HomeNode;
 let base: string;
@@ -23,6 +24,7 @@ before(async () => {
   writeFileSync(join(dir, 'audiences.json'), JSON.stringify({
     shop: { redirect: 'https://shop.test/signin', name: 'Shop', description: 'The shop', url: 'https://shop.test' },
     hidden: { redirect: 'https://hidden.test/auth', signup: { scopes: [] }, custom: 'kept' },
+    members: { redirect: 'https://members.test/auth', accounts: { scopes: ['members:read'] } },
   }));
   // invites from the account page only for admins
   writeFileSync(join(dir, 'invite-policy.json'), JSON.stringify({
@@ -34,7 +36,10 @@ before(async () => {
   await node.accounts.add({ sub: 'human:local:ada', username: 'ada', password: await hashPassword('ada password 1'), scopes: ['hn:admin', 'members:member'], createdAt: '2026-11-01T00:00:00Z' });
   await node.accounts.add({ sub: 'human:local:bo', username: 'bo', password: await hashPassword('bo password 1'), scopes: ['members:member'], createdAt: '2026-11-02T00:00:00Z' });
 });
-after(() => node.stop());
+after(() => {
+  node.stop();
+  assert.equal((node.site as unknown as { poll: unknown }).poll, null, 'the site watcher stopped too');
+});
 
 const hdrs = (extra: Record<string, string> = {}) => ({ 'x-real-ip': `10.4.${ipSeq >> 8 & 255}.${ipSeq++ & 255}`, ...extra });
 const get = async (path: string) => {
@@ -108,13 +113,28 @@ test('admins edit audiences (with a backup each time), and nobody else can', asy
   assert.equal((await post('/account/admin/people', {}, bo)).status, 403);
   const ada = await accountToken('ada', 'ada password 1');
   const list = await post('/account/admin/audiences', {}, ada);
-  assert.deepEqual(Object.keys(list.body.audiences).sort(), ['hidden', 'shop']);
+  assert.deepEqual(Object.keys(list.body.audiences).sort(), ['hidden', 'members', 'shop']);
 
   const add = await post('/account/admin/audiences/save', { id: 'board', entry: { name: 'Board', redirect: 'https://board.test/auth', requiredScopes: ['members:member'] } }, ada);
   assert.equal(add.status, 200, JSON.stringify(add.body));
   const file = JSON.parse(readFileSync(join(dir, 'audiences.json'), 'utf8'));
   assert.deepEqual(file.board, { redirect: 'https://board.test/auth', requiredScopes: ['members:member'], name: 'Board' });
   assert.ok(readdirSync(dir).some((f) => f.startsWith('audiences.json.bak-')), 'the file as it was is kept');
+
+  const path = join(dir, 'audiences.json');
+  const before = readFileSync(path, 'utf8');
+  for (const [id, reason] of [['hidden', /signup scopes/], ['members', /accounts scopes/]] as const) {
+    const conflict = await post('/account/admin/audiences/save', {
+      id, entry: { redirect: `https://${id}.test/back`, requiredScopes: ['new:scope'] },
+    }, ada);
+    assert.equal(conflict.status, 400);
+    assert.match(conflict.body.error, reason);
+    assert.equal(readFileSync(path, 'utf8'), before);
+  }
+  const reopened = audiencesStore(path);
+  assert.ok(reopened.writable());
+  assert.deepEqual(reopened.get(), file);
+  assert.deepEqual(node.audiences.get(), file);
 
   // editing keeps what the form doesn't show; clearing a field removes it
   assert.equal((await post('/account/admin/audiences/save', { id: 'hidden', entry: { redirect: 'https://hidden.test/back' } }, ada)).status, 200);
@@ -133,6 +153,24 @@ test('admins edit audiences (with a backup each time), and nobody else can', asy
   assert.equal((await post('/account/admin/audiences/remove', { id: 'board' }, ada)).status, 200);
   assert.equal(JSON.parse(readFileSync(join(dir, 'audiences.json'), 'utf8')).board, undefined);
   assert.ok(existsSync(join(dir, 'audiences.json')));
+});
+
+test('expired Discord grants cannot sponsor invites and only the operator can grant account administration', async () => {
+  const sub = 'human:local:bo';
+  const setRole = (age: number) => node.accounts.update(sub, a => ({
+    ...a, discord: { id: '707', grant: { scopes: ['hn:admin'] }, checkedAt: new Date(Date.now() - age).toISOString() },
+  }));
+  try {
+    setRole(DISCORD_SNAPSHOT_MAX_AGE_MS + 60_000);
+    const bo = await accountToken('bo', 'bo password 1');
+    assert.equal((await post('/account/invites/list', {}, bo)).status, 403);
+    assert.equal((await post('/account/invites', {}, bo)).status, 403);
+    setRole(0);
+    assert.equal((await post('/account/admin/people', {}, bo)).status, 403);
+    assert.equal((await post('/account/admin/audiences', {}, bo)).status, 403);
+  } finally {
+    node.accounts.update(sub, ({ discord, ...rest }) => rest);
+  }
 });
 
 test('admins see people and agents, grant and withdraw scopes, disable and enable — never themselves out', async () => {

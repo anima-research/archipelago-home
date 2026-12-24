@@ -36,7 +36,7 @@ before(async () => {
     discordClientId: 'cid', discordClientSecret: 'secret',
   }, { fetchImpl });
   base = `http://127.0.0.1:${await node.start()}`;
-  for (const [username, name] of [['ada', 'Ada'], ['bo', 'Bo']] as const) {
+  for (const [username, name] of [['ada', 'Ada'], ['bo', 'Bo'], ['cyd', 'Cyd']] as const) {
     await node.accounts.add({ sub: `human:local:${username}`, username, name, password: await hashPassword(`${username} password 1`), scopes: ['members:member'], createdAt: '' });
   }
 });
@@ -63,9 +63,14 @@ const postJson = async (path: string, body: unknown, cookie = '') => {
   const r = await fetch(base + path, { method: 'POST', body: JSON.stringify(body), headers: hdrs({ 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }) });
   return { status: r.status, setCookie: r.headers.getSetCookie(), body: (await r.json()) as Record<string, any> };
 };
+function confirmationOf(page: string): string {
+  return /"confirmation":"([^"]+)"/.exec(page)![1]!;
+}
+
 /** The confirm page's button, then on to Discord: the authorize URL and the browser's link cookie. */
-async function pressConnect(session: string) {
-  const start = await postJson('/login/discord/link', { audience: 'shop' }, session);
+async function pressConnect(session: string, prompt?: string) {
+  const confirmation = confirmationOf(prompt ?? (await get('/login/discord/link?audience=shop', session)).text);
+  const start = await postJson('/login/discord/link', { audience: 'shop', confirmation }, session);
   assert.equal(start.status, 200, JSON.stringify(start.body));
   const link = start.setCookie.find((x) => x.startsWith('__Host-hn_browser='))!.split(';')[0]!;
   const u = new URL(start.body.url);
@@ -85,11 +90,11 @@ test('from a service: the page names the account, its button links Discord to it
   assert.equal(ask.setCookie.length, 0);
   assert.equal(discordCalls.length, 0);
 
-  const { authorize, link } = await pressConnect(session);
+  const { authorize, link } = await pressConnect(session, ask.text);
   assert.equal(authorize.origin + authorize.pathname, 'https://discord.com/oauth2/authorize');
   assert.equal(authorize.searchParams.get('scope'), 'identify'); // no guild here: nothing but who they are
 
-  const cb = await get(`/oauth/callback?state=${authorize.searchParams.get('state')}&code=x`, link);
+  const cb = await get(`/oauth/callback?state=${authorize.searchParams.get('state')}&code=x`, `${session}; ${link}`);
   assert.equal(cb.status, 302);
   assert.match(cb.location!, /^https:\/\/shop\.test\/signin#token=/);
   const v = verifyToken(/#token=(.+)$/.exec(cb.location!)![1]!, { issuerId: node.issuer.id, iss: 'id.test', aud: 'shop' });
@@ -114,6 +119,25 @@ test('from a service: the link has to finish in the browser that started it', as
   const cb = await get(`/oauth/callback?state=${authorize.searchParams.get('state')}&code=x`); // not that browser's cookie
   assert.equal(cb.status, 403);
   assert.equal(node.accounts.byUsername('bo')!.discord, undefined);
+});
+
+test('a Discord confirmation follows the shown account and session through the callback', async () => {
+  const bo = await sessionOf('bo');
+  const cyd = await sessionOf('cyd');
+  const prompt = async () => (await get('/login/discord/link?audience=shop', bo)).text;
+  const start = (confirmation: string, session: string) => postJson('/login/discord/link', { audience: 'shop', confirmation }, session);
+  assert.equal((await start(confirmationOf(await prompt()), cyd)).status, 409);
+  assert.equal((await start(confirmationOf(await prompt()), await sessionOf('bo'))).status, 409);
+  assert.equal((await postJson('/login/discord/link', { audience: 'shop' }, bo)).status, 409);
+  const page = await prompt();
+  const { authorize, link } = await pressConnect(bo, page);
+  assert.equal((await start(confirmationOf(page), bo)).status, 409, 'single use');
+  const calls = discordCalls.length;
+  const cb = await get(`/oauth/callback?state=${authorize.searchParams.get('state')}&code=x`, `${cyd}; ${link}`);
+  assert.equal(cb.status, 403);
+  assert.equal(discordCalls.length, calls);
+  assert.equal(node.accounts.byUsername('bo')!.discord, undefined);
+  assert.equal(node.accounts.byUsername('cyd')!.discord, undefined);
 });
 
 test('from a service: the button needs the session, JSON, and an account without Discord', async () => {

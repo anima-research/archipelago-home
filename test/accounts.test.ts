@@ -74,6 +74,19 @@ test('store: a write that would duplicate a username is refused, file untouched'
   assert.equal(new AccountStore(path).bySub('human:local:b')?.username, undefined);
 });
 
+test('the locked write rechecks mailbox assignments against the other login method', () => {
+  const { path, store } = fresh();
+  store.add({ sub: 'human:local:jo', username: 'jo', createdAt: '' });
+  const other = new AccountStore(path);
+  other.add({ sub: 'human:local:pat', email: { address: 'pat.lee+docs@gmail.com' }, createdAt: '' });
+  const google = { email: 'PatLee@googlemail.com' };
+  assert.throws(() => store.update('human:local:jo', a => ({ ...a, google })), /another account/);
+  assert.throws(() => store.add({ sub: 'human:local:pat2', google: { ...google, sub: 'g-pat' }, createdAt: '' }), /another account/);
+  assert.equal(new AccountStore(path).byUsername('jo')?.google, undefined);
+  other.update('human:local:pat', a => ({ ...a, google: { ...google, sub: 'g-pat' } }));
+  assert.equal(new AccountStore(path).byGoogle('g-pat')?.sub, 'human:local:pat');
+});
+
 test('store: a crashed writer’s stale lock is broken, a live one waited for', () => {
   const { path, store } = fresh();
   writeFileSync(`${path}.lock`, '');

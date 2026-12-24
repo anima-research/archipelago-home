@@ -102,6 +102,7 @@ export class JsonStore<T> {
 
   stopWatching(): void {
     if (this.poll) clearInterval(this.poll);
+    this.poll = null;
   }
 
   /** Pick up an out-of-process write (the hn CLI) now rather than at the next
@@ -623,22 +624,20 @@ export function mcplDirectory(audiences: AudiencesConfig): Record<string, string
   return out;
 }
 
+/** Admin edits must pass the same validation as a fresh load of the file. */
+export function validateAudiences(raw: unknown): AudiencesConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  for (const v of Object.values(raw as AudiencesConfig)) {
+    if (!v || typeof v.redirect !== 'string') return null;
+    if (v.requiredScopes != null && !scopeList(v.requiredScopes)) return null; // null = none, as it always read
+    if (v.signup !== undefined && !signupOk(v.signup, v.requiredScopes ?? [])) return null;
+    if (v.accounts !== undefined && !signupOk(v.accounts, v.requiredScopes ?? [])) return null;
+  }
+  return raw as AudiencesConfig;
+}
+
 export function audiencesStore(path: string): JsonStore<AudiencesConfig> {
-  return new JsonStore<AudiencesConfig>(
-    path,
-    (raw) => {
-      if (!raw || typeof raw !== 'object') return null;
-      for (const v of Object.values(raw as AudiencesConfig)) {
-        if (!v || typeof v.redirect !== 'string') return null;
-        if (v.requiredScopes != null && !scopeList(v.requiredScopes)) return null; // null = none, as it always read
-        if (v.signup !== undefined && !signupOk(v.signup, v.requiredScopes ?? [])) return null;
-        if (v.accounts !== undefined && !signupOk(v.accounts, v.requiredScopes ?? [])) return null;
-      }
-      return raw as AudiencesConfig;
-    },
-    {},
-    'audiences',
-  );
+  return new JsonStore<AudiencesConfig>(path, validateAudiences, {}, 'audiences');
 }
 
 /** Union of scopes + merged claims for a member's role set. Pure. */
