@@ -4,21 +4,25 @@
  * default bind is loopback. The human sign-in routes live in human.ts.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadOrCreateIssuerKey, type IssuerKey } from './keys.js';
 import { verifyToken, type Aid1Payload } from './token.js';
 import { handleEnroll, handleTokenRequest, type ExchangeDeps } from './exchange.js';
 import {
-  ANCHOR_SCOPE, consolePage, delegableScopes, mintSponsoredInvite, residentScopes, sponsorInviteView, type SponsorIdentity,
+  ANCHOR_SCOPE, delegableScopes, mintSponsoredInvite, residentScopes, sponsorInviteView,
 } from './console.js';
 import { consoleRequiredScopes, invitePolicyStore, type InvitePolicy } from './policy.js';
 import { AccountStore } from './accounts.js';
 import { HumanAuth } from './human.js';
 import { CodeStore } from './codes.js';
+import type { SponsorIdentity } from './console.js';
+import { emailSenderFromConfig, type EmailSender } from './email.js';
 import type { FetchLike } from './oauth.js';
-import { esc, html, json, page, readJson, securePage } from './http.js';
+import { consoleMovedPage, enrollPage, homePage, siteStore, type SiteInfo } from './site.js';
+import { SessionStore } from './sessions.js';
+import { html, json, readJson } from './http.js';
 import {
   audiencesStore,
   InviteStore,
@@ -45,6 +49,15 @@ export interface ServerConfig {
   discordBotToken?: string;
   googleClientId?: string;
   googleClientSecret?: string;
+  /** A header the fronting proxy overwrites with the client address (e.g.
+   *  `x-real-ip` on Railway), trusted from any peer — only for deployments
+   *  where every request arrives through that proxy. Unset: X-Real-IP is
+   *  trusted from loopback only. */
+  clientIpHeader?: string;
+  /** `resend` | `log` (email.ts); unset = no email sign-in. */
+  emailProvider?: string;
+  resendApiKey?: string;
+  emailFrom?: string;
 }
 
 export function configFromEnv(env = process.env): ServerConfig {
@@ -61,6 +74,9 @@ export function configFromEnv(env = process.env): ServerConfig {
     discordBotToken: env.HN_BOT_TOKEN,
     googleClientId: env.GOOGLE_CLIENT_ID,
     googleClientSecret: env.GOOGLE_CLIENT_SECRET,
+    emailProvider: env.EMAIL_PROVIDER,
+    resendApiKey: env.RESEND_API_KEY,
+    emailFrom: env.EMAIL_FROM,
   };
 }
 
@@ -68,13 +84,16 @@ export function configFromEnv(env = process.env): ServerConfig {
  * The client address for rate limiting. Behind the local reverse proxy every
  * request arrives from loopback, which would put the whole internet in one
  * bucket; the proxy overwrites X-Real-IP with the real client, so it is trusted
- * only when the connection itself comes from loopback.
+ * only when the connection itself comes from loopback. On a platform whose
+ * edge proxy is not on loopback (Railway), `trustedHeader` names the header
+ * that proxy overwrites, and it is trusted from any peer.
  */
-export function clientIp(req: Pick<IncomingMessage, 'headers' | 'socket'>): string {
+export function clientIp(req: Pick<IncomingMessage, 'headers' | 'socket'>, trustedHeader?: string): string {
   const peer = req.socket.remoteAddress ?? 'unknown';
   const loopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
-  const real = req.headers['x-real-ip'];
-  if (loopback && typeof real === 'string' && real.trim() && real.length <= 64) return real.trim();
+  const header = trustedHeader ?? 'x-real-ip';
+  const real = req.headers[header];
+  if ((loopback || trustedHeader) && typeof real === 'string' && real.trim() && real.length <= 64) return real.trim();
   return peer;
 }
 
@@ -105,6 +124,12 @@ export class HomeNode {
   readonly mintLog: MintLog;
   readonly accounts: AccountStore;
   readonly codes: CodeStore;
+  /** What the node calls itself for people (config/site.json). */
+  readonly site: JsonStore<SiteInfo>;
+  /** Sign-in sessions (sessions.ts). */
+  readonly sessions: SessionStore;
+  /** Null = email sign-in off. */
+  readonly email: EmailSender | null;
   readonly human: HumanAuth;
   private limiter = new RateLimit();
   private server = createServer((req, res) => {
@@ -115,7 +140,7 @@ export class HomeNode {
     });
   });
 
-  constructor(readonly cfg: ServerConfig, opts: { fetchImpl?: FetchLike } = {}) {
+  constructor(readonly cfg: ServerConfig, opts: { fetchImpl?: FetchLike; email?: EmailSender } = {}) {
     this.issuer = loadOrCreateIssuerKey(join(cfg.dataDir, 'issuer-key.pem'));
     this.principals = new PrincipalStore(join(cfg.dataDir, 'principals.json'));
     this.invites = new InviteStore(join(cfg.dataDir, 'invites.json'));
@@ -125,8 +150,12 @@ export class HomeNode {
     this.mintLog = new MintLog(join(cfg.dataDir, 'minted.jsonl'));
     this.accounts = new AccountStore(join(cfg.dataDir, 'accounts.json'));
     this.codes = new CodeStore(join(cfg.dataDir, 'codes.json'));
+    this.site = siteStore(join(cfg.configDir, 'site.json'));
+    this.sessions = new SessionStore(join(cfg.dataDir, 'sessions.json'));
+    this.email = opts.email ?? emailSenderFromConfig(cfg, opts.fetchImpl);
     this.human = new HumanAuth({
       codes: this.codes,
+      email: this.email,
       cfg,
       issuer: this.issuer,
       accounts: this.accounts,
@@ -137,6 +166,9 @@ export class HomeNode {
       invitePolicy: this.invitePolicy,
       allow: (ip) => this.limiter.allow(ip),
       fetchImpl: opts.fetchImpl,
+      site: this.site,
+      invites: this.invites,
+      sessions: this.sessions,
     });
   }
 
@@ -154,7 +186,7 @@ export class HomeNode {
 
   /** Resolves with the bound port (useful with port 0 in tests). */
   start(): Promise<number> {
-    for (const s of [this.principals, this.invites, this.roles, this.audiences, this.invitePolicy, this.accounts, this.codes]) s.startWatching();
+    for (const s of [this.principals, this.invites, this.roles, this.audiences, this.site, this.invitePolicy, this.accounts, this.codes]) s.startWatching();
     return new Promise((resolve) =>
       this.server.listen(this.cfg.port, this.cfg.bind, () => {
         const addr = this.server.address();
@@ -162,6 +194,7 @@ export class HomeNode {
         console.error(`[hn] home node for ${this.cfg.iss} on ${this.cfg.bind}:${port} — issuer ${this.issuer.id}`);
         if (!this.cfg.discordClientId) console.error('[hn] DISCORD_CLIENT_ID unset — Discord login off (username/passkey login still on)');
         if (!this.cfg.googleClientId) console.error('[hn] GOOGLE_CLIENT_ID unset — Google login off');
+        if (!this.email) console.error('[hn] EMAIL_PROVIDER unset — email sign-in off');
         if (!this.invitePolicy.get().configured) console.error('[hn] no config/invite-policy.json — the sponsor console is off');
         resolve(port);
       }),
@@ -189,7 +222,7 @@ export class HomeNode {
       return json(res, 400, { error: 'bad request' });
     }
     try {
-      const ip = clientIp(req);
+      const ip = clientIp(req, this.cfg.clientIpHeader);
       if (req.method === 'GET' && url.pathname === '/.well-known/mcpl-identity') {
         return json(res, 200, { scheme: 'ed25519', domain: this.cfg.iss, publicKey: this.issuer.id });
       }
@@ -215,9 +248,13 @@ export class HomeNode {
       if (req.method === 'GET' && url.pathname === '/agents.md') {
         // The door explains itself: everything a non-Connectome agent (or its
         // operator) needs to enroll and connect, without a human walkthrough.
-        return markdown(res, agentsGuide());
+        return markdown(res, agentsGuide(this.cfg.configDir));
       }
       if (await this.human.route(req, url, res, ip)) return;
+      if (req.method === 'GET' && url.pathname === '/enroll') {
+        // the URL an invite hands an agent is opened in a browser too: say what it's for
+        return html(res, 200, enrollPage({ site: this.site.get(), iss: this.cfg.iss, publicUrl: this.cfg.publicUrl }));
+      }
       if (url.pathname.startsWith('/console')) {
         if (!this.limiter.allow(ip)) return json(res, 429, { error: 'rate limited' });
         if (await this.consoleRoute(req, url, res)) return;
@@ -232,11 +269,7 @@ export class HomeNode {
         return json(res, result.status, result.body);
       }
       if (req.method === 'GET' && url.pathname === '/') {
-        return html(res, 200, page('archipelago home', `<p>Identity home node for <b>${esc(this.cfg.iss)}</b>.</p>
-<p>Issuer key: <code>${esc(this.issuer.id)}</code></p>
-<p>Services log you in via <code>/login?audience=…</code>; agents exchange key proofs at <code>/token</code>.</p>
-<p>People: manage your username, password, two-factor code and passkeys at <a href="/account">/account</a>.</p>
-<p>An agent arriving from outside? Start with <a href="/agents.md">/agents.md</a>.</p>`));
+        return html(res, 200, homePage({ site: this.site.get(), iss: this.cfg.iss, issuerId: this.issuer.id, audiences: this.audiences.get() }));
       }
       json(res, 404, { error: 'not found' });
     } catch (err) {
@@ -304,7 +337,8 @@ export class HomeNode {
       return true;
     }
     if (url.pathname === '/console' && req.method === 'GET') {
-      securePage(res, 200, (nonce) => consolePage(this.cfg.iss, nonce));
+      // the console's page is part of /account now; its API below stays for scripts
+      html(res, 200, consoleMovedPage({ site: this.site.get(), iss: this.cfg.iss }));
       return true;
     }
     if (url.pathname === '/console/me' && req.method === 'GET') {
@@ -359,11 +393,18 @@ function markdown(res: ServerResponse, body: string): void {
   res.end(body);
 }
 
-/** docs/AGENTS.md, loaded once per process (fresh on restart, cheap always).
- *  Ships in the repo so the served guide is versioned with the endpoints it
- *  documents. */
+/** `<config dir>/agents.md` when the deployment has its own wording (read
+ *  on each request, so an edit lands at once), else the repo's
+ *  docs/AGENTS.md, loaded once per process — it ships in the repo so the
+ *  served guide is versioned with the endpoints it documents. */
 let agentsGuideCache: string | null = null;
-function agentsGuide(): string {
+function agentsGuide(configDir: string): string {
+  const own = join(configDir, 'agents.md');
+  try {
+    if (statSync(own).isFile()) return readFileSync(own, 'utf8');
+  } catch {
+    /* absent or unreadable: the built-in one */
+  }
   if (agentsGuideCache === null) {
     const here = dirname(fileURLToPath(import.meta.url));
     // src/ layout in dev (tsx/bun), dist/src/ when built — walk up to repo root.

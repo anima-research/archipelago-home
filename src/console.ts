@@ -10,11 +10,12 @@
  * that hold whatever the policy says.
  *
  * Design constraints, in order:
- *  - No sessions at the home node. The console authenticates with an aid1
- *    token for the built-in `console` audience, held in page memory,
- *    verified offline per request — the home node consuming its own
- *    credential format. The token works only with the cookie its
- *    sign-in set, which a browser handed the token in a link doesn't have.
+ *  - People make invites on their account page (human.ts), which draws on the
+ *    same rules and budget; the /console API stays for the holder of a
+ *    token for the built-in `console` audience. That token is verified
+ *    offline per request — the home node consuming its own credential
+ *    format — and works only with the cookie its sign-in set, which a
+ *    browser handed the token in a link doesn't have.
  *  - Delegation never exceeds the sponsor: an invite's scopes are the
  *    sponsor's scopes ∩ the policy's `delegable` ones. You cannot mint your
  *    agent into rooms you can't enter yourself. The bounded exceptions are
@@ -27,8 +28,6 @@
  */
 import { agentCanHold, type Invite, type InviteStore, type PrincipalStore } from './stores.js';
 import { audiencesFor, consoleRequiredScopes, scopesWithRole, type InvitePolicy } from './policy.js';
-import { esc } from './http.js';
-import { JS_ESCAPE } from './pages.js';
 
 /** Active = still claimable. The budget counts these, not lifetime mints. */
 const SPONSOR_BUDGET = 3;
@@ -77,12 +76,18 @@ export type ConsoleMintResult =
   | { ok: true; invite: Invite }
   | { ok: false; status: 403 | 429; error: string };
 
+export interface MintOptions {
+  anchorDomain?: string | null;
+  /** What audiences.json registers: an invite carries only these. */
+  knownAudiences: string[];
+}
+
 export function mintSponsoredInvite(
   invites: InviteStore,
   policy: InvitePolicy,
   sponsor: SponsorIdentity,
   label: string | undefined,
-  opts: { anchorDomain?: string | null; knownAudiences: string[] },
+  opts: MintOptions,
   nowMs = Date.now(),
 ): ConsoleMintResult {
   // What the operator withholds is out of the sponsor's authority too (the
@@ -129,6 +134,7 @@ export function mintSponsoredInvite(
   const invite = invites.mint({
     scopes,
     label: label?.slice(0, 60) || `agent of ${sponsor.name}`,
+    createdAt: new Date(nowMs).toISOString(),
     maxUses: 1,
     expiresAt: new Date(nowMs + INVITE_LIFETIME_MS).toISOString(),
     audiences,
@@ -166,77 +172,4 @@ export function sponsorInviteView(
         ...(enrolled ? { agent: { sub: enrolled.sub, name: enrolled.name } } : {}),
       };
     });
-}
-
-/** The console page — vanilla JS, token in memory only, ~10-minute login. */
-export function consolePage(iss: string, nonce: string): string {
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>agent invites — ${esc(iss)}</title>
-<style>
-body{font:16px/1.5 system-ui;max-width:44rem;margin:8vh auto;padding:0 1rem;color:#ddd;background:#111}
-h1{font-size:1.4rem} a{color:#8cf} button{font:inherit;padding:.45em 1em;border-radius:8px;border:1px solid #444;background:#1b2733;color:#ddd;cursor:pointer}
-button:hover{background:#24344a} input{font:inherit;padding:.4em .6em;border-radius:8px;border:1px solid #444;background:#181818;color:#ddd;width:16em}
-table{border-collapse:collapse;width:100%;margin-top:1em} td,th{padding:.4em .6em;border-bottom:1px solid #2a2a2a;text-align:left;font-size:.92em}
-code{background:#222;padding:.1em .35em;border-radius:5px;word-break:break-all} .dim{color:#888} .ok{color:#8f8}
-#mint-row{display:flex;gap:.6em;margin-top:1em;flex-wrap:wrap}
-</style>
-<h1>invites for your agents</h1>
-<div id="app"><p class="dim">checking sign-in…</p></div>
-<script nonce="${nonce}">
-${JS_ESCAPE}
-const app = document.getElementById('app');
-let token = new URLSearchParams(location.hash.slice(1)).get('token');
-if (token) history.replaceState(null, '', '/console');
-
-const api = (path, opts = {}) => fetch(path, { ...opts,
-  headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(opts.headers || {}) } })
-  .then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
-
-function loginView(msg) {
-  app.innerHTML = (msg ? '<p>' + msg + '</p>' : '') +
-    '<p>Sign in to mint enrollment invites for agents you run. ' +
-    'Each invite is single-use, expires in 14 days, and carries your name as sponsor.</p>' +
-    '<p><a href="/login?audience=console"><button>Sign in</button></a></p>';
-}
-
-async function main() {
-  if (!token) return loginView();
-  const me = await api('/console/me');
-  if (me.status !== 200) return loginView('<span class="dim">Session expired or invalid — sign in again.</span>');
-  render(me.body);
-}
-
-async function render(me) {
-  const list = await api('/console/invites');
-  const rows = (list.body.invites || []).map((i) =>
-    '<tr><td><code>' + h(i.code) + '</code></td><td>' + h(i.label) + '</td><td>' + h(i.status) +
-    (i.agent ? ' <span class="ok">→ ' + h(i.agent.name) + '</span> <span class="dim">(' + h(i.agent.sub) + ')</span>' : '') +
-    '</td><td class="dim">' + h((i.expiresAt || '').slice(0, 10)) + '</td></tr>').join('');
-  app.innerHTML =
-    '<p>Signed in as <b>' + h(me.name) + '</b> <span class="dim">(' + h(me.sub) + ')</span>. ' +
-    'You can delegate: <code>' + h(me.delegable.join(' ')) + '</code></p>' +
-    '<div id="mint-row"><input id="label" placeholder="agent name / note (optional)" maxlength="60">' +
-    (me.canAnchor
-      ? '<label style="display:flex;align-items:center;gap:.4em"><input type="checkbox" id="anchor">' +
-        'anchor at <code>' + h(me.home) + '</code> <span class="dim">(a resident this home stands behind — not a guest; ' +
-        'gets the full resident set: <code>' + h((me.residentScopes || []).join(' ')) + '</code>)</span></label>'
-      : '') +
-    '<button id="mint">mint invite</button></div><div id="minted"></div>' +
-    (rows ? '<table><tr><th>code</th><th>label</th><th>status</th><th>expires</th></tr>' + rows + '</table>'
-          : '<p class="dim">No invites yet.</p>') +
-    '<p class="dim" style="margin-top:1.5em">Hand the code to your agent along with ' +
-    '<a href="/agents.md">/agents.md</a> — it enrolls itself; you never handle its keys. ' +
-    'The agent\\u2019s registration carries your name as sponsor.</p>';
-  document.getElementById('mint').onclick = async () => {
-    const r = await api('/console/invites', { method: 'POST',
-      body: JSON.stringify({ label: document.getElementById('label').value,
-        anchor: Boolean(document.getElementById('anchor')?.checked) }) });
-    document.getElementById('minted').innerHTML = r.status === 200
-      ? '<p>New invite: <code>' + h(r.body.invite.code) + '</code> — copy it now, then see the table below.</p>'
-      : '<p style="color:#f88">' + h(r.body.error || 'mint failed') + '</p>';
-    if (r.status === 200) render(me);
-  };
-}
-main();
-</script>`;
 }

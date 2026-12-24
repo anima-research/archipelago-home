@@ -8,6 +8,7 @@ import { verifyToken, type Aid1Payload } from '../src/token.js';
 import { hashPassword, newSetupCode } from '../src/accounts.js';
 import { base32Decode, hotp, totpStep } from '../src/totp.js';
 import { SoftAuthenticator } from './helpers/authenticator.js';
+import { cookieLines } from './helpers/cookies.js';
 
 const HTTPS_ORIGIN = 'https://id.test';
 let node: HomeNode;
@@ -98,7 +99,7 @@ function verifyRedirectToken(redirect: string, aud: string, targetNode = node): 
 
 async function rawGet(path: string, extra: Record<string, string> = {}, b = base) {
   const r = await fetch(b + path, { headers: nextHeaders(extra), redirect: 'manual' });
-  const setCookie = r.headers.get('set-cookie');
+  const setCookie = cookieLines(r).join(', ') || null;
   return {
     status: r.status,
     text: await r.text(),
@@ -115,7 +116,7 @@ async function rawPost(path: string, body: unknown, extra: Record<string, string
     body: JSON.stringify(body),
     headers: nextHeaders({ 'content-type': 'application/json', ...extra }),
   });
-  const setCookie = r.headers.get('set-cookie');
+  const setCookie = cookieLines(r).join(', ') || null;
   return {
     status: r.status,
     body: (await r.json()) as Record<string, any>,

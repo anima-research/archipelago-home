@@ -50,10 +50,11 @@ test('a CLI invite revocation survives a concurrent console mint before the poll
       scopes: ['worlds:join'],
       iat: now,
       exp: now + 600,
+      jti: 'hand-minted',
     });
     const m1 = await fetch(`${base}/console/invites`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${sponsorTok}`, 'content-type': 'application/json', 'x-real-ip': '198.51.100.40' },
+      headers: { authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted', 'content-type': 'application/json', 'x-real-ip': '198.51.100.40' },
       body: JSON.stringify({ label: 'first' }),
     });
     assert.equal(m1.status, 200);
@@ -64,7 +65,7 @@ test('a CLI invite revocation survives a concurrent console mint before the poll
 
     const m2 = await fetch(`${base}/console/invites`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${sponsorTok}`, 'content-type': 'application/json', 'x-real-ip': '198.51.100.41' },
+      headers: { authorization: `Bearer ${sponsorTok}`, cookie: '__Host-hn_console=hand-minted', 'content-type': 'application/json', 'x-real-ip': '198.51.100.41' },
       body: JSON.stringify({ label: 'second' }),
     });
     assert.equal(m2.status, 200);

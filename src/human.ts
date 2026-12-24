@@ -4,18 +4,24 @@
  *
  *   GET  /login?audience=…        chooser: Discord · Google · username+password · passkey
  *   GET  /login/discord?state=…   → Discord OAuth (`?via=discord` on /login skips the chooser)
+ *   GET  /login/discord/link?audience=…  a service's "Connect Discord": a page naming the account
+ *                                 signed in here (the session); its button (POST, {audience})
+ *                                 links Discord to it and returns to that service signed in
  *   GET  /oauth/callback          Discord's return leg (also: linking Discord to an account)
  *   GET  /login/google?state=…    → Google OIDC (`?via=google` skips the chooser)
  *   GET  /oauth/google/callback   Google's return leg (also: linking Google; claiming an invite)
  *   POST /login/code              {state, code} → the code rides this sign-in: redeemed by
- *                                 whichever method finishes it, and with Google or Discord
- *                                 it also signs a newcomer up (codes.ts)
+ *                                 whichever method finishes it, and with email, Google or
+ *                                 Discord it also signs a newcomer up (codes.ts)
  *   POST /login/password          {state, username, password} → redirect | {next:"totp", ticket}
  *   POST /login/totp              {ticket, code}  (6-digit code or a recovery code)
  *   POST /login/passkey/begin     {state} → WebAuthn request options (discoverable, UV required)
  *   POST /login/passkey/finish    {state, credential}
- *   GET  /account (+ /account/…)  self-service, a built-in audience like the console
- *                                 (POST /account/code redeems an access code there)
+ *   POST /login/email/begin       {state, email} → a 6-digit code by mail, if the address could
+ *                                 sign in here (mailAllowed); the answer is the same 200 either
+ *                                 way (`?email=` on /login prefills it)
+ *   POST /login/email/finish      {state, email, code} → redirect; a newcomer's first time makes
+ *                                 their row (human:email:<id>)
  *   GET  /account/setup#code=…    one-time setup link from `hn user add` / `hn user reset`
  *
  * Whatever the method, the result is the same as it always was: a 10-minute,
@@ -30,19 +36,25 @@
  * starting the sign-in again.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { copyFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ANCHOR_SCOPE, mintSponsoredInvite, sponsorInviteView } from './console.js';
 import type { IssuerKey } from './keys.js';
 import { mintToken, newJti, verifyToken, type Aid1Payload } from './token.js';
 import { authorizeUrl, botGuildMember, completeOAuth, displayNameOf, oauthScopes, type FetchLike } from './oauth.js';
 import { completeGoogle, emailKey, googleAuthorizeUrl, newPkceVerifier, type GoogleIdentity } from './google.js';
 import { rejectionText, type AccessCode, type CodeRejection, type CodeStore } from './codes.js';
+import { CODE_TTL_MIN, maskEmail, signInCodeMessage, usableEmail, type EmailSender } from './email.js';
 import {
   anyOpen,
+  NODE_AUDIENCES,
   grantForRoles,
   openSites,
   signupGrant,
   type AudiencesConfig,
   type JsonStore,
+  type InviteStore,
   type MintLog,
   type MintRecord,
   type PrincipalStore,
@@ -58,6 +70,8 @@ import {
   loginMethods,
   looksLikeRecoveryCode,
   mergeGrants,
+  nameProblem,
+  newEmailSub,
   newRecoveryCodes,
   normalizeRecovery,
   normalizeUsername,
@@ -74,18 +88,35 @@ import { qrSvg } from './qr.js';
 import { clientDataChallenge, COSE_ALGS, verifyAssertion, verifyRegistration, type RelyingParty } from './webauthn.js';
 import { esc, html, json, page, readJson, redirect, securePage } from './http.js';
 import { consoleRequiredScopes, type InvitePolicy } from './policy.js';
-import { accountPage, loginPage, setupPage } from './pages.js';
+import { accountPage, discordConnectPage, loginPage, setupPage, type PageSite } from './pages.js';
+import type { SiteInfo } from './site.js';
+import { SESSION_COOKIE, type SessionStore } from './sessions.js';
 
 const LOGIN_TOKEN_TTL_MS = 10 * 60_000;
 const STATE_TTL_MS = 10 * 60_000;
+/** On a "no access" page, for someone who has an account here: the way to sign out or change how they sign in. */
+const ACCOUNT_HINT = '<p>To sign out, or to sign in a different way, open <a href="/account">your account</a>.</p>';
 const TICKET_TTL_MS = 5 * 60_000;
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const TOTP_SETUP_TTL_MS = 15 * 60_000;
+const EMAIL_CODE_TTL_MS = CODE_TTL_MIN * 60_000;
+const EMAIL_WINDOW_MS = 10 * 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+/** A hardened code: 10 characters of base32, ~50 bits — what an address
+ *  gets once it has drawn enough wrong guesses that six digits are too few. */
+const LONG_CODE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+/** The one answer a wrong, spent, expired or never-sent code gets. */
+const EMAIL_CODE_WRONG = 'wrong or expired code';
+/** The one answer /login/email/begin gives: it must not say whether the address holds anything. */
+export const EMAIL_SENT_MESSAGE = 'If this address can sign in here, a code is on its way.';
 const MAX_PENDING = 10_000;
 
 export interface HumanConfig {
   iss: string;
   publicUrl: string;
+  /** Where the config files live: admins' audience edits are written there (with a backup). */
+  configDir?: string;
   discordClientId?: string;
   discordClientSecret?: string;
   discordBotToken?: string;
@@ -98,6 +129,8 @@ export interface HumanDeps {
   issuer: IssuerKey;
   accounts: AccountStore;
   codes: CodeStore;
+  /** Null = no email sign-in: the method isn't offered and its routes 404. */
+  email: EmailSender | null;
   principals: PrincipalStore;
   roles: JsonStore<RolesConfig>;
   audiences: JsonStore<AudiencesConfig>;
@@ -107,6 +140,12 @@ export interface HumanDeps {
   /** Per-IP limiter shared with the other internet-facing routes. */
   allow: (ip: string) => boolean;
   fetchImpl?: FetchLike;
+  /** What the node calls itself for people (config/site.json). */
+  site: JsonStore<SiteInfo>;
+  /** Agent invites: made from the account page by people the console's gate admits. */
+  invites: InviteStore;
+  /** Sign-in sessions: sign in once, continue as that account (sessions.ts). */
+  sessions: SessionStore;
 }
 
 /** A state is bound to the browser that asked for it (`browser`, also in an
@@ -162,7 +201,10 @@ class Throttle {
   fail(k: string, now = Date.now()): void {
     const e = this.m.get(k);
     if (!e || e.until <= now) {
-      if (this.m.size > MAX_PENDING) this.m.clear();
+      if (this.m.size >= MAX_PENDING) {
+        for (const [key, val] of this.m) if (val.until <= now) this.m.delete(key); // the expired first
+        if (this.m.size >= MAX_PENDING) this.m.delete(this.m.keys().next().value!); // then the oldest
+      }
       this.m.set(k, { n: 1, until: now + this.windowMs });
     } else e.n += 1;
   }
@@ -183,6 +225,20 @@ function googleLink(g: GoogleIdentity, now: string, fallback = ''): NonNullable<
   return { sub: g.sub, email: g.email ?? fallback, ...(g.name ? { name: g.name } : {}), linkedAt: now };
 }
 
+/** Holding this scope (an operator grant) makes someone one of this node's admins on the account page. */
+export const ADMIN_SCOPE = 'hn:admin';
+const AUDIENCE_ID = /^[a-z][a-z0-9-]{0,39}$/;
+const SCOPE = /^[A-Za-z0-9:._-]{1,64}$/;
+/** https anywhere; http only for a local service (development). */
+function webUrl(s: string): boolean {
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname));
+  } catch {
+    return false;
+  }
+}
+
 export class HumanAuth {
   private states = new Pending<LoginState & { exp: number }>();
   private tickets = new Pending<{ sub: string; state: string; exp: number; tries: number }>();
@@ -191,9 +247,44 @@ export class HumanAuth {
     | { kind: 'register'; sub: string; userId: string; exp: number }
   >();
   private totpSetups = new Pending<{ secret: string; exp: number }>();
+  /** One-time email codes, keyed `<purpose>:<emailKey>`. While one is
+   *  pending, a new request re-sends IT (same code, same expiry): nobody
+   *  can knock out a holder's live code by asking for another. `decoy`: an
+   *  address that holds nothing gets an entry that can't match, so
+   *  finishing against it looks exactly like a wrong code. `long`: made
+   *  while the address was hardened (see wrongPerAddress). `email` is the
+   *  stored address a code goes to, never the typed spelling. */
+  private emailCodes = new Pending<{ code: string; email: string; exp: number; decoy: boolean; long: boolean; sub?: string }>();
   private pwFailures = new Throttle(5, 15 * 60_000);
   private totpFailures = new Throttle(10, 15 * 60_000);
+  /** Codes REQUESTED (not failures): 3 per address and 10 per client address in 10 minutes. */
+  private emailPerAddress = new Throttle(3, EMAIL_WINDOW_MS);
+  private emailPerIp = new Throttle(10, EMAIL_WINDOW_MS);
+  /**
+   * Wrong guesses are charged to the GUESSER, not the address, so a
+   * stranger can't lock a holder out:
+   *   - per client address, 20 wrong an hour (any address, pending or not);
+   *   - per (address, client address) pair, 10 wrong a day — a hard lock on
+   *     that source for that address;
+   *   - per address, a backstop that doesn't refuse: at 30 wrong a day the
+   *     address's codes become long (~50 bits) for the rest of the day.
+   * A guess at an address with no code pending counts only against the
+   * client address. Nothing here is per-code: a holder's live code can't
+   * be knocked out by guessing at it.
+   */
+  private wrongPerIp = new Throttle(20, HOUR_MS);
+  private wrongPerPair = new Throttle(10, DAY_MS);
+  private wrongPerAddress = new Throttle(30, DAY_MS);
+  /** Mail per address, a day, across sign-in and link codes. */
+  private mailPerAddress = new Throttle(20, DAY_MS);
+  /** Link codes per account: 3 a day — a signed-in person can't use this node to mail the world. */
+  private linkCodes = new Throttle(3, DAY_MS);
   readonly rp: RelyingParty;
+
+  /** The node as people know it, for the pages. */
+  private at(): PageSite {
+    return { site: this.d.site.get(), iss: this.d.cfg.iss };
+  }
 
   constructor(private d: HumanDeps) {
     const u = new URL(d.cfg.publicUrl);
@@ -208,6 +299,9 @@ export class HumanAuth {
   }
   private get googleCallbackUrl(): string {
     return `${this.d.cfg.publicUrl}/oauth/google/callback`;
+  }
+  private get emailOn(): boolean {
+    return this.d.email !== null;
   }
 
   /** Built-in audiences of this very node — no config entry, no server
@@ -243,13 +337,14 @@ export class HumanAuth {
       // The static pages and /account/me are cheap and unlimited (people
       // behind one venue NAT share an address); everything that starts or
       // completes a sign-in is limited.
-      if (p === '/account') securePage(res, 200, (n) => accountPage(this.d.cfg.iss, n));
-      else if (p === '/account/setup') securePage(res, 200, (n) => setupPage(this.d.cfg.iss, n));
+      if (p === '/account') securePage(res, 200, (n) => accountPage(this.at(), n));
+      else if (p === '/account/setup') securePage(res, 200, (n) => setupPage(this.at(), n));
       else if (p === '/account/me') this.me(req, res);
       else if (!isLogin) return false;
       else if (!this.d.allow(ip)) json(res, 429, { error: 'too many requests — wait a minute' });
-      else if (p === '/login') this.loginPage(req, url, res);
+      else if (p === '/login') await this.loginPage(req, url, res);
       else if (p === '/login/discord') this.discordStart(url, res);
+      else if (p === '/login/discord/link') this.discordLinkFor(req, url, res);
       else if (p === '/oauth/callback') await this.callback(req, url, res);
       else if (p === '/login/google') this.googleStart(url, res);
       else if (p === '/oauth/google/callback') await this.googleCallback(req, url, res);
@@ -270,16 +365,25 @@ export class HumanAuth {
     const body = ((await readJson(req)) ?? {}) as Record<string, unknown>;
     const h = this.posts[p];
     if (!h) return false;
-    await h(req, res, body);
+    await h(req, res, body, ip);
     return true;
   }
 
-  private posts: Record<string, (req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>) => Promise<void> | void> = {
+  private posts: Record<string, (req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>, ip: string) => Promise<void> | void> = {
     '/login/code': (_q, res, b) => this.loginCode(res, b),
     '/login/password': (_q, res, b) => this.loginPassword(res, b),
     '/login/totp': (_q, res, b) => this.loginTotp(res, b),
     '/login/passkey/begin': (_q, res, b) => this.passkeyLoginBegin(res, b),
     '/login/passkey/finish': (_q, res, b) => this.passkeyLoginFinish(res, b),
+    '/login/email/begin': (_q, res, b, ip) => this.emailLoginBegin(res, b, ip),
+    '/login/email/finish': (_q, res, b, ip) => this.emailLoginFinish(res, b, ip),
+    '/login/session': (q, res, b) => this.loginSession(q, res, b),
+    '/login/discord/link': (q, res, b) => this.discordLinkStart(q, res, b),
+    '/account/signout': (q, res) => this.signOut(q, res),
+    '/account/email/begin': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkBegin(res, t, b, ip)),
+    '/account/email/finish': (q, res, b, ip) => this.withAccount(q, res, (t) => this.emailLinkFinish(res, t, b, ip)),
+    '/account/email/unlink': (q, res) => this.withAccount(q, res, (t) => this.emailUnlink(res, t)),
+    '/account/name': (q, res, b) => this.withAccount(q, res, (t) => this.setName(res, t, b)),
     '/account/setup/info': (_q, res, b) => this.setupInfo(res, b),
     '/account/setup': (_q, res, b) => this.setupFinish(res, b),
     '/account/password': (q, res, b) => this.withAccount(q, res, (t) => this.setPassword(res, t, b)),
@@ -295,7 +399,178 @@ export class HumanAuth {
     '/account/code': (q, res, b) => this.withAccount(q, res, (t) => this.accountCode(res, t, b)),
     '/account/google/link': (q, res) => this.withAccount(q, res, (t) => this.googleLink(q, res, t)),
     '/account/google/unlink': (q, res) => this.withAccount(q, res, (t) => this.googleUnlink(res, t)),
+    // agent invites (what the console was), for people its gate admits
+    '/account/invites/list': (q, res) => this.withAccount(q, res, (t) => this.invitesList(res, t)),
+    '/account/invites': (q, res, b) => this.withAccount(q, res, (t) => this.inviteMint(res, t, b)),
+    '/account/invites/withdraw': (q, res, b) => this.withAccount(q, res, (t) => this.inviteWithdraw(res, t, b)),
+    // the node's admins (hn:admin): audiences, people, agents
+    '/account/admin/audiences': (q, res) => this.withAdmin(q, res, () => this.adminAudiences(res)),
+    '/account/admin/audiences/save': (q, res, b) => this.withAdmin(q, res, (a) => this.adminAudienceSave(res, a, b)),
+    '/account/admin/audiences/remove': (q, res, b) => this.withAdmin(q, res, (a) => this.adminAudienceRemove(res, a, b)),
+    '/account/admin/people': (q, res) => this.withAdmin(q, res, () => this.adminPeople(res)),
+    '/account/admin/people/set': (q, res, b) => this.withAdmin(q, res, (a) => this.adminPersonSet(res, a, b)),
+    '/account/admin/agents': (q, res) => this.withAdmin(q, res, () => this.adminAgents(res)),
   };
+
+  // ── agent invites on the account page (the console's rules: its gate, the invite policy) ──
+
+  /** The grant this account would carry on the console, if the console's gate admits it; else null. */
+  private consoleGrant(a: HumanAccount): RoleGrant | null {
+    const gate = consoleRequiredScopes(this.d.invitePolicy.get());
+    if (gate === null || a.disabled) return null;
+    const grant = withheld(mergeGrants(this.storedGrant(a), this.d.codes.grantFor(a.codes, 'console')), a);
+    return grant && gate.every((s) => grant.scopes.includes(s)) ? grant : null;
+  }
+
+  private invitesList(res: ServerResponse, t: Aid1Payload): void {
+    const a = this.d.accounts.bySub(t.sub);
+    if (!a || !this.consoleGrant(a)) return json(res, 403, { error: 'this account can’t make invites for agents here' });
+    json(res, 200, { invites: sponsorInviteView(this.d.invites, this.d.principals, t.sub) });
+  }
+
+  private inviteMint(res: ServerResponse, t: Aid1Payload, b: Record<string, unknown>): void {
+    const a = this.d.accounts.bySub(t.sub);
+    const grant = a ? this.consoleGrant(a) : null;
+    if (!a || !grant) return json(res, 403, { error: 'this account can’t make invites for agents here' });
+    const label = typeof b.label === 'string' ? b.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60) : '';
+    const r = mintSponsoredInvite(this.d.invites, this.d.invitePolicy.get(),
+      { sub: a.sub, name: displayName(a), scopes: grant.scopes, ...(a.withhold ? { withhold: a.withhold } : {}) },
+      label || undefined,
+      { anchorDomain: b.anchor === true && grant.scopes.includes(ANCHOR_SCOPE) ? this.d.cfg.iss : null, knownAudiences: Object.keys(this.d.audiences.get()) });
+    if (!r.ok) return json(res, r.status, { error: r.error });
+    this.d.mintLog.append({ at: new Date().toISOString(), sub: a.sub, aud: 'console', scopes: r.invite.scopes, exp: Math.floor(Date.parse(r.invite.expiresAt!) / 1000), by: 'account' });
+    console.error(`[hn] account: ${a.sub} (${displayName(a)}) minted invite ${r.invite.code} [${r.invite.scopes.join(' ')}]`);
+    json(res, 200, { invite: r.invite, agentsMd: `${this.d.cfg.publicUrl}/agents.md` });
+  }
+
+  private inviteWithdraw(res: ServerResponse, t: Aid1Payload, b: Record<string, unknown>): void {
+    const a = this.d.accounts.bySub(t.sub);
+    if (!a || !this.consoleGrant(a)) return json(res, 403, { error: 'this account can’t make invites for agents here' });
+    const inv = this.d.invites.all().find((i) => i.code === String(b.code ?? '') && i.sponsor === t.sub);
+    if (!inv || (inv.uses ?? 0) >= (inv.maxUses ?? 1)) return json(res, 404, { error: 'no such invite waiting' });
+    this.d.invites.revoke(inv.code);
+    console.error(`[hn] account: ${t.sub} withdrew invite ${inv.code}`);
+    json(res, 200, { ok: true });
+  }
+
+  // ── admins: people holding hn:admin (an operator grant: hn user set <who> --scopes hn:admin) ──
+
+  private isAdmin(a: HumanAccount | undefined): boolean {
+    return Boolean(a && !a.disabled && withheld(this.storedGrant(a), a)?.scopes.includes(ADMIN_SCOPE));
+  }
+
+  private withAdmin(req: IncomingMessage, res: ServerResponse, fn: (admin: HumanAccount) => void | Promise<void>): void | Promise<void> {
+    return this.withAccount(req, res, (t) => {
+      const a = this.d.accounts.bySub(t.sub);
+      if (!this.isAdmin(a)) return json(res, 403, { error: 'for this node’s admins only' });
+      return fn(a!);
+    });
+  }
+
+  private adminAudiences(res: ServerResponse): void {
+    json(res, 200, { audiences: this.d.audiences.get(), builtIn: [...NODE_AUDIENCES] });
+  }
+
+  /** Writes audiences.json under its lock, keeping a dated copy of what was there before. */
+  private writeAudiences(admin: HumanAccount, what: string, fn: (cur: AudiencesConfig) => AudiencesConfig): void {
+    const dir = this.d.cfg.configDir;
+    if (dir) {
+      try {
+        copyFileSync(join(dir, 'audiences.json'), join(dir, `audiences.json.bak-${new Date().toISOString().replace(/[:.]/g, '')}`));
+      } catch {
+        /* no file yet: nothing to keep */
+      }
+    }
+    this.d.audiences.update(fn);
+    console.error(`[hn] admin: ${admin.sub} (${displayName(admin)}) ${what}`);
+  }
+
+  private adminAudienceSave(res: ServerResponse, admin: HumanAccount, b: Record<string, unknown>): void {
+    const id = String(b.id ?? '').trim();
+    if (!AUDIENCE_ID.test(id)) return json(res, 400, { error: 'an audience id is 1–40 lowercase letters, digits or dashes, starting with a letter' });
+    if (NODE_AUDIENCES.has(id)) return json(res, 400, { error: `“${id}” is this node’s own` });
+    const e = (b.entry ?? {}) as Record<string, unknown>;
+    const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const redirect = str(e.redirect, 500);
+    if (!webUrl(redirect)) return json(res, 400, { error: 'the sign-in return address must be an https:// URL (http:// only on localhost)' });
+    const url = str(e.url, 500), api = str(e.api, 500), mcpl = str(e.mcpl, 500);
+    if (url && !webUrl(url)) return json(res, 400, { error: 'the service link must be an https:// URL' });
+    if (api && !webUrl(api)) return json(res, 400, { error: 'the API address must be an https:// URL' });
+    if (mcpl && !/^wss:\/\/[^\s]+$/.test(mcpl)) return json(res, 400, { error: 'the MCPL address must be a wss:// URL' });
+    const scopes = Array.isArray(e.requiredScopes) ? e.requiredScopes.map((s) => String(s).trim()).filter(Boolean) : [];
+    if (scopes.some((s) => !SCOPE.test(s))) return json(res, 400, { error: 'scopes are letters, digits and : . _ - (up to 64 characters)' });
+    const fields = { name: str(e.name, 60), description: str(e.description, 300), url, api, mcpl };
+    this.writeAudiences(admin, `saved audience ${id}`, (cur) => {
+      // whatever else the entry carries (signup, fields from a newer version) stays as it was
+      const next: Record<string, unknown> = { ...(cur[id] ?? {}), redirect, requiredScopes: scopes };
+      for (const [k, v] of Object.entries(fields)) {
+        if (v) next[k] = v;
+        else delete next[k];
+      }
+      if (!scopes.length) delete next.requiredScopes;
+      return { ...cur, [id]: next as unknown as AudiencesConfig[string] };
+    });
+    json(res, 200, { ok: true, audiences: this.d.audiences.get() });
+  }
+
+  private adminAudienceRemove(res: ServerResponse, admin: HumanAccount, b: Record<string, unknown>): void {
+    const id = String(b.id ?? '');
+    if (!this.d.audiences.get()[id]) return json(res, 404, { error: 'no such audience' });
+    this.writeAudiences(admin, `removed audience ${id}`, (cur) => {
+      const { [id]: _gone, ...rest } = cur;
+      return rest;
+    });
+    json(res, 200, { ok: true, audiences: this.d.audiences.get() });
+  }
+
+  private adminPeople(res: ServerResponse): void {
+    const people = this.d.accounts.all().map((a) => ({
+      sub: a.sub, name: displayName(a), createdAt: a.createdAt, disabled: Boolean(a.disabled),
+      scopes: a.scopes ?? [], withhold: a.withhold ?? [], admin: this.isAdmin(a),
+      signIn: [
+        ...(a.email ? [`email ${maskEmail(a.email.address)}`] : []),
+        ...(a.google?.sub ? [`Google ${maskEmail(a.google.email)}`] : []),
+        ...(a.discord ? [`Discord${a.discord.name ? ` ${a.discord.name}` : ''}`] : []),
+        ...(a.password ? ['password'] : []),
+        ...(a.passkeys?.length ? [`${a.passkeys.length} passkey${a.passkeys.length === 1 ? '' : 's'}`] : []),
+        ...(a.totp ? ['two-factor'] : []),
+      ],
+    }));
+    json(res, 200, { people });
+  }
+
+  private adminPersonSet(res: ServerResponse, admin: HumanAccount, b: Record<string, unknown>): void {
+    const target = this.d.accounts.bySub(String(b.sub ?? ''));
+    if (!target) return json(res, 404, { error: 'no such person' });
+    let scopes: string[] | undefined;
+    if (b.scopes !== undefined) {
+      if (!Array.isArray(b.scopes)) return json(res, 400, { error: 'scopes: a list' });
+      scopes = [...new Set(b.scopes.map((s) => String(s).trim()).filter(Boolean))];
+      if (scopes.some((s) => !SCOPE.test(s))) return json(res, 400, { error: 'scopes are letters, digits and : . _ - (up to 64 characters)' });
+    }
+    const disabled = typeof b.disabled === 'boolean' ? b.disabled : undefined;
+    // no locking yourself out from here: another admin, or the CLI, can do that
+    if (target.sub === admin.sub && (disabled === true || (scopes && !scopes.includes(ADMIN_SCOPE)))) {
+      return json(res, 400, { error: 'you can’t disable yourself or take away your own admin here' });
+    }
+    const next = this.d.accounts.update(target.sub, (x) => {
+      const n: HumanAccount = { ...x, ...(scopes ? { scopes } : {}), ...(disabled !== undefined ? { disabled } : {}) };
+      if (scopes && !scopes.length) delete n.scopes;
+      if (disabled === false) delete n.disabled;
+      return n;
+    });
+    console.error(`[hn] admin: ${admin.sub} (${displayName(admin)}) set ${target.sub}${scopes ? ` scopes [${scopes.join(' ')}]` : ''}${disabled !== undefined ? (disabled ? ' disabled' : ' enabled') : ''}`);
+    json(res, 200, { ok: true, person: { sub: next!.sub, scopes: next!.scopes ?? [], disabled: Boolean(next!.disabled) } });
+  }
+
+  private adminAgents(res: ServerResponse): void {
+    const agents = this.d.principals.all().filter((p) => p.kind === 'agent').map((p) => ({
+      sub: p.sub, name: p.name, scopes: p.scopes, audiences: p.audiences ?? null,
+      sponsor: typeof p.claims?.sponsorName === 'string' ? p.claims.sponsorName : typeof p.claims?.sponsor === 'string' ? p.claims.sponsor : null,
+      tier: typeof p.claims?.tier === 'string' ? p.claims.tier : null, expires: p.expires ?? null,
+    }));
+    json(res, 200, { agents });
+  }
 
   // ── sign-in ──
 
@@ -325,7 +600,7 @@ export class HumanAuth {
   private browserValue(req: IncomingMessage, res: ServerResponse): string {
     const had = cookie(req, this.cookieName(BROWSER_COOKIE));
     const value = BROWSER_VALUE.test(had) ? had : randomBytes(24).toString('base64url');
-    res.setHeader('set-cookie', this.cookieLine(BROWSER_COOKIE, value, STATE_TTL_MS / 1000, 'Lax'));
+    this.addCookie(res, this.cookieLine(BROWSER_COOKIE, value, STATE_TTL_MS / 1000, 'Lax'));
     return value;
   }
 
@@ -347,17 +622,34 @@ export class HumanAuth {
     return false;
   }
 
-  private loginPage(req: IncomingMessage, url: URL, res: ServerResponse): void {
+  private async loginPage(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
     const audience = url.searchParams.get('audience') ?? '';
     if (!this.audienceRedirect(audience)) {
       return html(res, 400, page('unknown audience', `<p>Unknown audience <code>${esc(audience)}</code>.</p>`));
+    }
+    // Signed in here already (a session): the node's own account page opens straight away; any other
+    // service gets a one-click "Continue as", so nobody is signed in to a service without asking.
+    // `?switch=1` is "use another account".
+    const sess = url.searchParams.get('switch') ? undefined : this.sessionAccount(req);
+    if (sess && audience === 'account') {
+      const out = this.issue('account', await this.resolve(sess), 'session');
+      if (out.ok) return this.redirectOk(res, out);
     }
     const browser = this.browserValue(req, res);
     const state = this.newState({ intent: 'login', audience, browser, exp: Date.now() + STATE_TTL_MS });
     if (url.searchParams.get('via') === 'discord' && this.discordOn) return this.toDiscord(res, state);
     if (url.searchParams.get('via') === 'google' && this.googleOn) return this.toGoogle(res, state);
+    // `?email=` prefills the email field, so an invitation
+    // can link straight here — nothing is sent until they ask.
+    const prefill = (url.searchParams.get('email') ?? '').trim().slice(0, 254);
     securePage(res, 200, (nonce) =>
-      loginPage({ iss: this.d.cfg.iss, audience, state, discord: this.discordOn, google: this.googleOn, open: !!signupGrant(this.d.audiences.get(), audience), nonce }),
+      loginPage({
+        iss: this.d.cfg.iss, site: this.d.site.get(), audience,
+        ...(sess ? { continueAs: displayName(sess) } : {}), ...(this.d.audiences.get()[audience]?.name ? { audienceName: this.d.audiences.get()[audience]!.name } : {}),
+        state, discord: this.discordOn, google: this.googleOn, email: this.emailOn,
+        ...(this.emailOn && usableEmail(prefill) ? { prefillEmail: prefill } : {}),
+        open: !!signupGrant(this.d.audiences.get(), audience), nonce,
+      }),
     );
   }
 
@@ -371,10 +663,52 @@ export class HumanAuth {
   }
 
   private toDiscord(res: ServerResponse, state: string): void {
+    // The member-reading scope is asked only when roles are read with the person's own token:
+    // a guild in roles.json and no bot token.
+    const identifyOnly = Boolean(this.d.cfg.discordBotToken) || !this.d.roles.get().guildId;
     redirect(
       res,
-      authorizeUrl(this.d.cfg.discordClientId!, `${this.d.cfg.publicUrl}/oauth/callback`, state, oauthScopes(Boolean(this.d.cfg.discordBotToken))),
+      authorizeUrl(this.d.cfg.discordClientId!, `${this.d.cfg.publicUrl}/oauth/callback`, state, oauthScopes(identifyOnly)),
     );
+  }
+
+  /**
+   * "Connect Discord" pressed on a service's own page (GET /login/discord/link?audience=…[&sub=…&email=…]).
+   * This page asks first, naming the account this browser is signed in as here: linking is what lets
+   * a Discord account sign in as it, so it is never started by a link alone. The button (POST, below)
+   * starts the round trip; after it the person returns to that service signed in.
+   * With no session here, or Discord connected already, it is that service's ordinary sign-in; and when
+   * the service says whose account it means (`sub`) and the session is someone else's, a sign-in as
+   * another account.
+   */
+  private discordLinkFor(req: IncomingMessage, url: URL, res: ServerResponse): void {
+    const audience = url.searchParams.get('audience') ?? '';
+    if (!this.audienceRedirect(audience)) {
+      return html(res, 400, page('unknown audience', `<p>Unknown audience <code>${esc(audience)}</code>.</p>`));
+    }
+    if (!this.discordOn) return html(res, 503, page('login unavailable', '<p>Discord login is not configured on this node.</p>'));
+    const email = url.searchParams.get('email');
+    const signIn = `/login?audience=${encodeURIComponent(audience)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
+    const a = this.sessionAccount(req);
+    const meant = url.searchParams.get('sub');
+    if (a && meant && a.sub !== meant) return redirect(res, `${signIn}&switch=1`);
+    if (!a || a.discord || a.sub.startsWith('human:discord:')) return redirect(res, signIn);
+    const audienceName = this.d.audiences.get()[audience]?.name;
+    securePage(res, 200, (nonce) =>
+      discordConnectPage({ ...this.at(), name: displayName(a), audience, ...(audienceName ? { audienceName } : {}), other: `${signIn}&switch=1`, nonce }),
+    );
+  }
+
+  /** That page's button: the link round trip for the session's account, bound to this browser like the account page's. */
+  private discordLinkStart(req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>): void {
+    const audience = String(b.audience ?? '');
+    if (!this.discordOn || !this.audienceRedirect(audience)) return json(res, 400, { error: 'nothing to connect here' });
+    const a = this.sessionAccount(req);
+    if (!a) return json(res, 401, { error: 'that sign-in has ended — sign in again' });
+    if (a.discord || a.sub.startsWith('human:discord:')) return json(res, 400, { error: 'this account already has Discord connected' });
+    const browser = this.browserValue(req, res);
+    const state = this.newState({ intent: 'link', provider: 'discord', sub: a.sub, browser, audience, exp: Date.now() + STATE_TTL_MS });
+    json(res, 200, { url: `${this.d.cfg.publicUrl}/login/discord?state=${state}` });
   }
 
   private async callback(req: IncomingMessage, url: URL, res: ServerResponse): Promise<void> {
@@ -426,8 +760,10 @@ export class HumanAuth {
       }
       if (!acct) return html(res, 400, page('link failed', '<p>That account can’t take a Discord link right now. Start again from your sign-in settings.</p>'));
       console.error(`[hn] account: ${acct.sub} linked discord:${user.id} (${discordName})`);
-      const out = this.issue('account', { sub: acct.sub, name: displayName(acct), grant: this.storedGrant(acct), account: acct }, 'oauth');
-      return out.ok ? this.redirectOk(res, out) : html(res, out.status, page('no access', `<p>${esc(out.error)}</p>`));
+      // Back to where the link was asked for: the account page, or the service whose page had the button.
+      const out = this.issue(st.audience, { sub: acct.sub, name: displayName(acct), grant: this.storedGrant(acct), account: acct }, 'oauth');
+      if (out.ok) return this.redirectOk(res, out);
+      return html(res, out.status, page('no access', `<p>Discord is connected to your account now, but the account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}).</p>${ACCOUNT_HINT}`));
     }
 
     let acct = this.d.accounts.byDiscord(user.id);
@@ -450,10 +786,19 @@ export class HumanAuth {
       ? { sub: acct.sub, name: displayName(acct), grant, account: acct }
       : { sub: `human:discord:${user.id}`, name: discordName, grant };
     const out = this.issue(st.audience, who, 'oauth');
-    if (out.ok) return this.redirectOk(res, out);
+    if (out.ok) {
+      if (acct) this.startSession(res, acct.sub, 'oauth'); // a row-less Discord sign-in has nothing to continue as
+      return this.redirectOk(res, out);
+    }
     console.error(`[hn] login refused: discord:${user.id} (${user.username}) at ${st.audience} — ${out.error}`);
-    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — your Discord account
-doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '' : ' (you are not in the guild)'}. If you were given an access code, enter it on the sign-in page; otherwise ask an operator for access.</p>${this.openHint(st.audience)}`));
+    // A node that reads no Discord roles (no guild in roles.json) has no role to point at.
+    const why = this.d.roles.get().guildId
+      ? `your Discord account
+doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '' : ' (you are not in the guild)'}. If you were given an access code, enter it on the sign-in page; otherwise ask an operator for access.`
+      : acct
+        ? `you’re signed in, but this account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}). Ask an operator for access, then try again.`
+        : `this Discord account isn't connected to an account here. Sign in the way you usually do, then connect Discord from there. If you were given an access code, enter it on the sign-in page.`;
+    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — ${why}</p>${acct ? ACCOUNT_HINT : ''}${this.openHint(st.audience)}`));
   }
 
   private async loginPassword(res: ServerResponse, b: Record<string, unknown>): Promise<void> {
@@ -478,7 +823,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       this.tickets.set(ticket, { sub: acct.sub, state: String(b.state), exp: Date.now() + TICKET_TTL_MS, tries: 0 });
       return json(res, 200, { next: 'totp', ticket });
     }
-    return this.respond(res, await this.finishLogin(String(b.state), acct, 'password'));
+    return this.respondSignedIn(res, await this.finishLogin(String(b.state), acct, 'password'), acct.sub, 'password');
   }
 
   private async loginTotp(res: ServerResponse, b: Record<string, unknown>): Promise<void> {
@@ -505,7 +850,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       return json(res, 401, { error: 'wrong code' });
     }
     this.tickets.take(ticketId);
-    return this.respond(res, await this.finishLogin(t.state, this.d.accounts.bySub(acct.sub)!, 'password'));
+    return this.respondSignedIn(res, await this.finishLogin(t.state, this.d.accounts.bySub(acct.sub)!, 'password'), acct.sub, 'password');
   }
 
   /**
@@ -590,7 +935,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       ...a,
       passkeys: (a.passkeys ?? []).map((p) => (p.id === passkey.id ? { ...p, signCount: v.signCount, lastUsedAt: now } : p)),
     }))!;
-    return this.respond(res, await this.finishLogin(String(b.state), fresh, 'passkey'));
+    return this.respondSignedIn(res, await this.finishLogin(String(b.state), fresh, 'passkey'), fresh.sub, 'passkey');
   }
 
   /** Password/passkey path: resolve the grant (Discord leg included), mint,
@@ -652,7 +997,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
         const snap = cur?.id === dc.id ? cur : undefined;
         const age = snap?.checkedAt ? Date.now() - Date.parse(snap.checkedAt) : Infinity;
         if (age <= DISCORD_SNAPSHOT_MAX_AGE_MS) discordGrant = snap!.grant ?? null;
-        else note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
+        else if (this.d.roles.get().guildId) note = 'your Discord roles need re-checking — sign in with Discord once, then this works again';
       }
     }
     return { sub: account.sub, name: displayName(account), grant: mergeGrants(discordGrant, operatorGrant(account)), account, note };
@@ -671,7 +1016,10 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
     // revoked code stops working at the next sign-in.
     const live = this.d.accounts.bySub(who.sub);
     // Codes, and an audience open to newcomers, count for that audience only.
-    const grant = withheld(mergeGrants(who.grant, this.d.codes.grantFor(live?.codes, audience), signupGrant(this.d.audiences.get(), audience)), live);
+    const grant = withheld(
+      mergeGrants(who.grant, this.d.codes.grantFor(live?.codes, audience), signupGrant(this.d.audiences.get(), audience)),
+      live,
+    );
     if (audience === 'account') {
       // Managing your own sign-in needs an account, or a Discord login that
       // would qualify for something (strangers don't get to create rows).
@@ -716,13 +1064,57 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
   }
 
   private redirectOk(res: ServerResponse, out: Extract<Outcome, { ok: true }>): void {
-    if (out.cookie) res.setHeader('set-cookie', out.cookie);
+    if (out.cookie) this.addCookie(res, out.cookie);
     redirect(res, out.redirect);
+  }
+
+  // ── sign-in sessions (sessions.ts): sign in once here, continue as that account later ──
+
+  private sessionCookie(value: string, maxAgeS: number): string {
+    return this.cookieLine(SESSION_COOKIE, value, maxAgeS, 'Lax');
+  }
+
+  /** Adds a cookie to the response, beside any it already sets. */
+  private addCookie(res: ServerResponse, c: string): void {
+    const prev = res.getHeader('set-cookie');
+    res.setHeader('set-cookie', [...(Array.isArray(prev) ? prev : prev ? [String(prev)] : []), c]);
+  }
+
+  private startSession(res: ServerResponse, sub: string, by: string): void {
+    const s = this.d.sessions.create(sub, by);
+    this.addCookie(res, this.sessionCookie(s.value, s.maxAgeS));
+  }
+
+  /** The account this browser's session is for, if it's live and the account still signs in. */
+  private sessionAccount(req: IncomingMessage): HumanAccount | undefined {
+    const s = this.d.sessions.find(cookie(req, this.cookieName(SESSION_COOKIE)));
+    const a = s ? this.d.accounts.bySub(s.sub) : undefined;
+    return a && !a.disabled ? a : undefined;
+  }
+
+  /** A sign-in that went through: the token's redirect, and a session for next time. */
+  private respondSignedIn(res: ServerResponse, out: Outcome, sub: string, by: string): void {
+    if (out.ok) this.startSession(res, sub, by);
+    this.respond(res, out);
+  }
+
+  /** "Continue as …" on the sign-in page: the session's account, through the same checks as any sign-in. */
+  private async loginSession(req: IncomingMessage, res: ServerResponse, b: Record<string, unknown>): Promise<void> {
+    const a = this.sessionAccount(req);
+    if (!a) return json(res, 401, { error: 'that sign-in has ended — sign in again' });
+    this.respond(res, await this.finishLogin(String(b.state ?? ''), a, 'session'));
+  }
+
+  /** Signing out here ends this browser's session (tokens already out live out their minutes). */
+  private signOut(req: IncomingMessage, res: ServerResponse): void {
+    this.d.sessions.end(cookie(req, this.cookieName(SESSION_COOKIE)));
+    this.addCookie(res, this.sessionCookie('', 0));
+    json(res, 200, { ok: true });
   }
 
   private respond(res: ServerResponse, out: Outcome): void {
     if (out.ok) {
-      if (out.cookie) res.setHeader('set-cookie', out.cookie);
+      if (out.cookie) this.addCookie(res, out.cookie);
       json(res, 200, { redirect: out.redirect });
     } else json(res, out.status, { error: out.status === 403 && !/disabled/.test(out.error) ? `signed in, but no access: ${out.error}` : out.error });
   }
@@ -795,6 +1187,17 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       canLinkDiscord: this.discordOn && !discordAnchored && !a?.discord,
       google: a?.google ? { email: a.google.email, linked: Boolean(a.google.sub) } : null,
       canLinkGoogle: this.googleOn && !a?.google?.sub,
+      // The address itself stays off the wire: the page shows a masked form.
+      email: a?.email ? { address: maskEmail(a.email.address), since: a.email.verifiedAt ?? null, invited: !a.email.verifiedAt, canUnlink: !t.sub.startsWith('human:email:') } : null,
+      canLinkEmail: this.emailOn && !a?.email,
+      // an email-made row has no anchor to be named by: its name is its own to set
+      nameEditable: t.sub.startsWith('human:email:'),
+      // agent invites, when the console's gate admits this account (the console page is part of this one now)
+      invites: (() => {
+        const g = a ? this.consoleGrant(a) : null;
+        return g ? { canAnchor: g.scopes.includes(ANCHOR_SCOPE), agentsMd: `${this.d.cfg.publicUrl}/agents.md` } : null;
+      })(),
+      admin: this.isAdmin(a),
       codes: (a?.codes ?? []).flatMap((r) => {
         const c = this.d.codes.byId(r.id);
         return c && !c.revoked ? [{ label: c.label, audiences: c.audiences, at: r.at }] : [];
@@ -1011,7 +1414,7 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
   }
 
   /** A newcomer with a code: the code is spent first, then their row is made. */
-  private signUp(sub: string, code: string, anchor: Pick<HumanAccount, 'discord' | 'google'>): { code: AccessCode; account: HumanAccount } | CodeRejection {
+  private signUp(sub: string, code: string, anchor: Pick<HumanAccount, 'discord' | 'google' | 'email'>): { code: AccessCode; account: HumanAccount } | CodeRejection {
     const existing = this.d.accounts.bySub(sub);
     if (existing) return this.redeemInto(sub, code);
     const c = this.d.codes.redeem(code, sub);
@@ -1025,6 +1428,224 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
     }
     console.error(`[hn] account: ${sub} signed up with ${c.id} (${c.label}) → ${c.audiences.join(', ')}`);
     return { code: c, account };
+  }
+
+  // ── email: a one-time code to an address ──
+
+  /**
+   * May this address be sent a sign-in code? One that signs in already, one
+   * an operator invited (by email or for Google), and — as with Google — any
+   * address when a good access code rides this sign-in or some audience is
+   * open to newcomers.
+   */
+  private mailAllowed(typed: string, st: { code?: string }): boolean {
+    return Boolean(this.d.accounts.byEmail(typed) || this.emailInvite(typed)) || this.newcomers(st);
+  }
+  private newcomers(st: { code?: string }): boolean {
+    return st.code ? typeof this.d.codes.check(st.code) !== 'string' : anyOpen(this.d.audiences.get());
+  }
+  /** A row invited by address for Google and not claimed yet: reading the
+   *  mailbox claims it as well (for any address, not just the ones Google vouches for). */
+  private emailInvite(address: string): HumanAccount | undefined {
+    const a = this.d.accounts.byGoogleInvite(address);
+    return a && !a.email && !a.sub.startsWith('human:google:') ? a : undefined;
+  }
+
+  /**
+   * Request a code. The answer is the same 200 whether or not the address
+   * holds anything, the counters run either way, and the mail goes out
+   * after the answer — so neither the body nor the timing says who has an
+   * account. A code is made only for an address that may sign in
+   * (`login`, mailAllowed), or whatever the signed-in person names
+   * (`link`: they must read that mailbox to finish).
+   */
+  private emailBegin(res: ServerResponse, b: Record<string, unknown>, ip: string, purpose: 'login' | 'link', by: { sub?: string; allowed: boolean }): void {
+    const { sub, allowed: entitled } = by;
+    if (!this.emailOn) return json(res, 404, { error: 'email sign-in is not configured on this node' });
+    const typed = String(b.email ?? '').trim();
+    if (!usableEmail(typed)) return json(res, 400, { error: 'enter an email address' });
+    const key = emailKey(typed);
+    if (this.emailPerIp.locked(ip) || this.emailPerAddress.locked(key)) {
+      return json(res, 429, { error: 'too many codes requested — wait 10 minutes' });
+    }
+    if (this.mailPerAddress.locked(key)) return json(res, 429, { error: 'too many codes for this address today — try again tomorrow' });
+    if (this.wrongPerPair.locked(`${key}|${ip}`)) return json(res, 429, { error: 'too many wrong codes from here for this address — try again tomorrow' });
+    if (purpose === 'link' && this.linkCodes.locked(sub!)) return json(res, 429, { error: 'too many link codes for this account today — try again tomorrow' });
+    this.emailPerIp.fail(ip);
+    this.emailPerAddress.fail(key);
+    this.mailPerAddress.fail(key);
+    if (purpose === 'link') this.linkCodes.fail(sub!);
+    // The stored address, never the typed spelling: a look-alike that keys
+    // the same (google.ts emailKey) must not be mailed instead.
+    const acct = purpose === 'login' ? this.d.accounts.byEmail(typed) : undefined;
+    const hardened = this.wrongPerAddress.locked(key);
+    const k = `${purpose}:${key}`;
+    let p = this.emailCodes.get(k);
+    // (someone who may not ask leaves a live code alone: its owner may be waiting on it)
+    if (!p || (p.decoy && entitled) || (sub !== undefined && p.sub !== sub) || (hardened && !p.long)) {
+      p = {
+        code: !entitled ? randomBytes(32).toString('hex') : hardened ? longCode() : randomInt(0, 1_000_000).toString().padStart(6, '0'),
+        email: acct?.email?.address ?? typed,
+        exp: Date.now() + EMAIL_CODE_TTL_MS, decoy: !entitled, long: hardened, ...(sub ? { sub } : {}),
+      };
+      this.emailCodes.set(k, p);
+    }
+    json(res, 200, { ok: true, message: EMAIL_SENT_MESSAGE });
+    if (p.decoy || !entitled) return;
+    // After the answer: neither the body nor its timing says who has an account.
+    const { code, email } = p;
+    setImmediate(() => {
+      const m = signInCodeMessage(code);
+      this.d.email!.send(email, m.subject, m.text).then(
+        () => console.error(`[hn] email code sent to ${maskEmail(email)} (${purpose})`),
+        (err) => console.error(`[hn] email code to ${maskEmail(email)} failed: ${(err as Error).message}`),
+      );
+    });
+  }
+
+  /**
+   * The pending code for this address and purpose. Missing, spent, expired,
+   * decoy and wrong all get the one answer, so nothing here says whether the
+   * address holds anything. A match is NOT spent here: the caller spends it
+   * (`spend`) once its own write went through, so a write refused under a
+   * held lock doesn't burn the code.
+   */
+  private checkEmailCode(b: Record<string, unknown>, purpose: 'login' | 'link', ip: string, sub?: string):
+    { email: string; spend: () => void } | { status: number; body: { error: string } } {
+    const typed = String(b.email ?? '').trim();
+    const code = String(b.code ?? '').replace(/[\s-]+/g, '').toLowerCase();
+    const key = emailKey(typed);
+    const pair = `${key}|${ip}`;
+    const k = `${purpose}:${key}`;
+    if (this.wrongPerIp.locked(ip)) return { status: 429, body: { error: 'too many wrong codes — wait an hour' } };
+    if (this.wrongPerPair.locked(pair)) return { status: 429, body: { error: 'too many wrong codes from here for this address — try again tomorrow' } };
+    const p = this.emailCodes.get(k);
+    if (!p || (sub !== undefined && p.sub !== sub)) {
+      this.wrongPerIp.fail(ip); // nothing pending: the address isn't charged
+      return { status: 401, body: { error: EMAIL_CODE_WRONG } };
+    }
+    // a six-digit code pending from before the address was hardened no longer counts
+    const ok = !p.decoy && (p.long || !this.wrongPerAddress.locked(key)) && safeEqual(sha256hex(code), sha256hex(p.code));
+    if (!ok) {
+      this.wrongPerIp.fail(ip);
+      this.wrongPerPair.fail(pair);
+      this.wrongPerAddress.fail(key);
+      return { status: 401, body: { error: EMAIL_CODE_WRONG } };
+    }
+    // Reading the mailbox proved it is theirs: they may ask for codes again
+    // (a guesser never gets here, so the limits hold against them).
+    this.emailPerAddress.clear(key);
+    this.wrongPerPair.clear(pair);
+    return { email: p.email, spend: () => void this.emailCodes.take(k) };
+  }
+
+  private emailLoginBegin(res: ServerResponse, b: Record<string, unknown>, ip: string): void {
+    const st = this.states.get(String(b.state ?? ''));
+    if (!st || st.intent !== 'login') return json(res, 400, { error: 'this sign-in page expired — reload it' });
+    this.emailBegin(res, b, ip, 'login', { allowed: this.mailAllowed(String(b.email ?? '').trim(), st) });
+  }
+
+  private async emailLoginFinish(res: ServerResponse, b: Record<string, unknown>, ip: string): Promise<void> {
+    const state = String(b.state ?? '');
+    const st = this.states.get(state);
+    if (!st || st.intent !== 'login') return json(res, 400, { error: 'this sign-in page expired — reload it' });
+    if (!this.emailOn) return json(res, 404, { error: 'email sign-in is not configured on this node' });
+    const checked = this.checkEmailCode(b, 'login', ip);
+    if ('status' in checked) return json(res, checked.status, checked.body);
+    const { email } = checked;
+    const now = new Date().toISOString();
+    const verified = { address: email, verifiedAt: now };
+    let acct = this.d.accounts.byEmail(email);
+    try {
+      const inv = acct ? undefined : this.emailInvite(email);
+      if (acct && !acct.email!.verifiedAt && !acct.disabled) {
+        acct = this.d.accounts.update(acct.sub, (a) => (a.email && emailKey(a.email.address) === emailKey(email) ? { ...a, email: { ...a.email, verifiedAt: now } } : a));
+        console.error(`[hn] account: ${acct?.sub} claimed by email (${maskEmail(email)})`);
+      } else if (inv) {
+        acct = inv.disabled ? inv : this.d.accounts.update(inv.sub, (a) => ({ ...a, email: verified }));
+        if (!inv.disabled) console.error(`[hn] account: ${inv.sub} claimed by email (${maskEmail(email)})`);
+      } else if (!acct) {
+        // Past here they have shown the mailbox is theirs, so saying what it holds tells nobody else.
+        const g = this.d.accounts.byGoogleAddress(email);
+        if (g) return json(res, 403, { error: 'this address already signs in here with Google — continue with Google, then add the address under sign-in settings' });
+        if (!this.newcomers(st)) return json(res, 403, { error: 'no account here signs in with this address — if you were given an access code, enter it first' });
+        const sub = newEmailSub();
+        if (st.code) {
+          const r = this.signUp(sub, st.code, { email: verified });
+          if (typeof r === 'string') return json(res, 400, { error: rejectionText(r) });
+          acct = r.account;
+        } else {
+          // As with Google: the row holds nothing, and issue() decides what it opens.
+          acct = this.d.accounts.add({ sub, email: verified, createdAt: now, notes: `signed up by email at ${st.audience}` });
+          console.error(`[hn] account: ${sub} signed up by email (${maskEmail(email)}) at ${st.audience}`);
+        }
+      }
+    } catch (err) {
+      console.error(`[hn] email sign-in for ${maskEmail(email)} not saved: ${(err as Error).message}`);
+      acct = undefined;
+    }
+    if (!acct) return json(res, 409, { error: 'that didn’t go through — try again' }); // the code stays good
+    checked.spend();
+    return this.respondSignedIn(res, await this.finishLogin(state, acct, 'email'), acct.sub, 'email');
+  }
+
+  private setName(res: ServerResponse, t: Aid1Payload, b: Record<string, unknown>): void {
+    const a = this.d.accounts.bySub(t.sub);
+    if (!a || !t.sub.startsWith('human:email:')) return json(res, 400, { error: 'this account is named by its sign-in provider' });
+    const bad = nameProblem(b.name, this.d.accounts, (n) => this.d.principals.nameTaken(n), t.sub);
+    if (bad) return json(res, 400, { error: bad });
+    const name = String(b.name).trim();
+    try {
+      this.d.accounts.update(t.sub, (x) => ({ ...x, name }));
+    } catch (err) {
+      return json(res, 409, { error: (err as Error).message });
+    }
+    console.error(`[hn] account: ${t.sub} set its name`);
+    json(res, 200, this.view(t));
+  }
+
+  private emailLinkBegin(res: ServerResponse, t: Aid1Payload, b: Record<string, unknown>, ip: string): void {
+    if (!this.emailOn) return json(res, 400, { error: 'email sign-in is not configured on this node' });
+    const a = this.ensureAccount(t);
+    if (!a) return json(res, 404, { error: 'no account' });
+    if (a.email) return json(res, 400, { error: 'an email address is already linked — remove it first' });
+    this.emailBegin(res, b, ip, 'link', { sub: a.sub, allowed: true });
+  }
+
+  /** The code came back: the address is theirs, and becomes a way in. */
+  private emailLinkFinish(res: ServerResponse, t: Aid1Payload, b: Record<string, unknown>, ip: string): void {
+    const checked = this.checkEmailCode(b, 'link', ip, t.sub);
+    if ('status' in checked) return json(res, checked.status, checked.body);
+    const { email } = checked;
+    const other = this.d.accounts.byEmail(email);
+    if (other && other.sub !== t.sub) return json(res, 409, { error: 'that address already signs in to another account here' });
+    let acct: HumanAccount | undefined;
+    try {
+      acct = this.d.accounts.update(t.sub, (a) => {
+        if (a.disabled || a.email) throw new Error('an email address is already linked — remove it first');
+        return { ...a, email: { address: email, verifiedAt: new Date().toISOString() } };
+      });
+    } catch (err) {
+      return json(res, 409, { error: (err as Error).message });
+    }
+    if (!acct) return json(res, 404, { error: 'no account' });
+    checked.spend();
+    console.error(`[hn] account: ${acct.sub} linked email ${maskEmail(email)}`);
+    json(res, 200, this.view(t));
+  }
+
+  private emailUnlink(res: ServerResponse, t: Aid1Payload): void {
+    const a = this.d.accounts.bySub(t.sub);
+    if (!a?.email) return json(res, 400, { error: 'no email address linked' });
+    if (t.sub.startsWith('human:email:')) return json(res, 400, { error: 'this account IS your email identity — it can’t be removed' });
+    if (restricted(a)) return json(res, 400, { error: RESTRICTED_UNLINK });
+    if (loginMethods(a) <= 1) return json(res, 400, { error: 'that’s your only way to sign in — add another first' });
+    this.d.accounts.update(t.sub, (x) => {
+      const { email: _e, ...rest } = x;
+      return rest;
+    });
+    console.error(`[hn] account: ${t.sub} unlinked email ${maskEmail(a.email.address)}`);
+    json(res, 200, this.view(t));
   }
 
   // ── Google ──
@@ -1140,6 +1761,12 @@ doesn't have a role that grants access to <b>${esc(st.audience)}</b>${member ? '
       } else acct = inv; // disabled: refused just below
     }
     let fresh = false;
+    if (!acct && !inv && this.emailOn && g.email && this.d.accounts.byEmail(g.email)) {
+      // The address already signs in here by email: a second account for the
+      // same person helps nobody, and an address alone links nothing.
+      console.error(`[hn] login refused: google:${g.sub} (${label}) at ${st.audience} — its address signs in by email`);
+      return html(res, 403, page('you have an account', `<p><b>${esc(g.email)}</b> already signs in here by email. Use <b>Email</b> on the sign-in page, then link Google under <a href="/login?audience=account">sign-in settings</a>.</p>`));
+    }
     if (!acct && !inv && !st.code && anyOpen(this.d.audiences.get())) {
       // This node is open to newcomers somewhere: a Google account we don't
       // know gets its row on first sign-in, wherever it started. The row
@@ -1197,9 +1824,12 @@ If you were given an access code, enter it on the sign-in page first. If you hav
     const who = await this.resolve(acct);
     if (this.d.accounts.bySub(acct.sub)?.disabled) return html(res, 403, page('account disabled', '<p>This account is disabled. Ask an operator.</p>'));
     const out = this.issue(st.audience, who, 'google');
-    if (out.ok) return this.redirectOk(res, out);
+    if (out.ok) {
+      this.startSession(res, acct.sub, 'google');
+      return this.redirectOk(res, out);
+    }
     console.error(`[hn] login refused: ${acct.sub} via google at ${st.audience} — ${out.error}`);
-    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — you’re signed in, but this account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}). Ask an operator for access, then try again.</p>${this.openHint(st.audience)}`));
+    return html(res, out.status, page('no access', `<p>Hi <b>${esc(who.name)}</b> — you’re signed in, but this account doesn’t have access to <b>${esc(st.audience)}</b> (${esc(out.error)}). Ask an operator for access, then try again.</p>${ACCOUNT_HINT}${this.openHint(st.audience)}`));
   }
 
   private googleLink(req: IncomingMessage, res: ServerResponse, t: Aid1Payload): void {
@@ -1285,6 +1915,10 @@ If you were given an access code, enter it on the sign-in page first. If you hav
 }
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function longCode(): string {
+  return Array.from({ length: 10 }, () => LONG_CODE_ALPHABET[randomInt(0, LONG_CODE_ALPHABET.length)]).join('');
+}
 
 function cookie(req: IncomingMessage, name: string): string {
   for (const part of (req.headers.cookie ?? '').split(';')) {

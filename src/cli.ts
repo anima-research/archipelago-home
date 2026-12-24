@@ -14,6 +14,7 @@
  *   hn user ls [--json]
  *   hn user reset <username> [--clear-2fa] [--clear-passkeys]             → new setup link
  *   hn user set <username> [--scopes a,b] [--name "Display"] [--tier x] [--google <email> | --google none]
+ *                                  [--email <email> | --email none]     also on `hn user add`: they sign in with a code sent there
  *   hn user disable <username>     hn user enable <username>
  *   hn user restrict <username | sub | discord-id> [--ignore-roles <role id>,…] [--withhold a,b] [--clear]
  *                                  roles that don't count for this person / scopes they never hold
@@ -30,6 +31,7 @@ import { loadOrCreateIssuerKey } from './keys.js';
 import { mintToken, parseTtl, type Aid1Payload, type PrincipalKind } from './token.js';
 import { audiencesStore, InviteStore, MintLog, PrincipalStore, type Principal } from './stores.js';
 import { CodeStore } from './codes.js';
+import { usableEmail } from './email.js';
 import { configFromEnv, HomeNode, type ServerConfig } from './server.js';
 import { AccountStore, displayName, newSetupCode, normalizeUsername, usernameProblem, type HumanAccount } from './accounts.js';
 import { emailKey, looksLikeEmail } from './google.js';
@@ -190,7 +192,7 @@ function main(): void {
     }
 
     default:
-      die(`unknown command "${cmd}" — serve | fingerprint | mint | invite | ls | revoke | revoke-invite | user`);
+      die(`unknown command "${cmd}" — serve | fingerprint | mint | invite | ls | revoke | revoke-invite | user | code`);
   }
 }
 
@@ -226,6 +228,7 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
     `  ${a.username ?? '—'}  ${a.sub}  "${displayName(a)}"` +
     `  pw:${a.password ? 'y' : 'n'} 2fa:${a.totp ? 'y' : 'n'} passkeys:${a.passkeys?.length ?? 0}` +
     `${a.discord ? `  discord:${a.discord.id}` : ''}${a.google ? `  google:${a.google.email}${a.google.sub ? '' : '(invited)'}` : ''}` +
+    `${a.email ? `  email:${a.email.address}${a.email.verifiedAt ? '' : '(invited)'}` : ''}` +
     `${a.scopes?.length ? `  [${a.scopes.join(' ')}]` : ''}` +
     `${a.ignoreRoles?.length ? `  ignore-roles:${a.ignoreRoles.join(',')}` : ''}${a.withhold?.length ? `  withhold:${a.withhold.join(',')}` : ''}` +
     `${a.setup ? `  setup-link-until:${a.setup.exp.slice(0, 16)}` : ''}${a.disabled ? '  [DISABLED]' : ''}`;
@@ -269,11 +272,24 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
     return { email: v.trim() };
   };
 
+  /** --email <address>: their way in is a code sent there. */
+  const emailFlag = (forSub?: string): { address: string } | null | undefined => {
+    const v = flag.get('email')?.trim();
+    if (v === undefined) return undefined;
+    if (v === 'none') return null;
+    if (!usableEmail(v)) die(`--email wants an email address (or "none"), got "${v}"`);
+    const k = emailKey(v);
+    const clash = accounts.all().find((x) => x.sub !== forSub && ((x.email && emailKey(x.email.address) === k) || (x.google && emailKey(x.google.email) === k)));
+    if (clash) die(`${v} is already on an account: ${clash.sub} ("${displayName(clash)}"). If it's the person: hn user set ${clash.username ?? clash.sub} --scopes … (replaces the list)`);
+    return { address: v };
+  };
+
   switch (sub) {
     case 'add': {
       const username = normalizeUsername(rawName ?? die('usage: hn user add <username> [--scopes a,b] [--name "Display"]'));
       const tier = flag.get('tier');
       const google = googleFlag(); // first: an address already on an account says whose, whatever the username
+      const email = emailFlag();
       const bad = usernameProblem(username, accounts, (n) => principals.nameTaken(n));
       if (bad) die(bad);
       const { code, setup } = newSetupCode();
@@ -283,12 +299,18 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
         ...(flag.get('name') ? { name: flag.get('name')!.slice(0, 32) } : {}),
         ...(scopesFlag ? { scopes: scopesFlag } : {}),
         ...(tier ? { claims: { tier } } : {}),
-        // Invited by Google address: that is their way in, no setup link.
-        ...(google ? { google } : { setup }),
+        // Invited by address: that is their way in, no setup link.
+        ...(google ? { google } : {}),
+        ...(email ? { email } : {}),
+        ...(google || email ? {} : { setup }),
         createdAt: new Date().toISOString(),
         notes: `hn user add ${new Date().toISOString().slice(0, 10)}`,
       });
       console.error(`[hn] account human:local:${username} created [${(scopesFlag ?? []).join(' ') || 'no scopes yet — hn user set --scopes'}]`);
+      if (email) {
+        console.error(`[hn] they sign in with a code sent to ${email.address}: ${cfg.publicUrl}/login?audience=account&email=${encodeURIComponent(email.address)}`);
+        if (!cfg.emailProvider) console.error('[hn] note: EMAIL_PROVIDER is not set in this shell — email sign-in must be on in the service for that to work');
+      }
       if (google) {
         console.error(`[hn] they sign in with "Continue with Google" as ${google.email} (the first sign-in links it). For a password too: hn user reset ${username}`);
         if (!/@(gmail|googlemail)\.com$/i.test(google.email)) {
@@ -296,6 +318,7 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
         }
         return;
       }
+      if (email) return;
       console.error(`[hn] send them this one-time link (valid 72h) to set a password:`);
       console.log(setupLink(code));
       return;
@@ -343,6 +366,8 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
         die(`${a.sub} IS a Google identity — its Google link can't be changed (make a new account for another address)`);
       }
       const google = googleFlag(a.sub);
+      if (flag.has('email') && a.sub.startsWith('human:email:')) die(`${a.sub} IS an email identity — its address can't be changed (make a new account for another address)`);
+      const email = emailFlag(a.sub);
       if (google !== undefined && a.google?.sub) console.error(`[hn] note: replacing the linked Google account (${a.google.email}) on ${a.sub}`);
       const next = accounts.update(a.sub, (x) => {
         const n: HumanAccount = {
@@ -351,8 +376,10 @@ function userCmd(cfg: ServerConfig, principals: PrincipalStore, pos: string[], f
           ...(flag.get('name') ? { name: flag.get('name')!.slice(0, 32) } : {}),
           ...(tier ? { claims: { ...x.claims, tier } } : {}),
           ...(google ? { google } : {}),
+          ...(email ? { email } : {}),
         };
         if (google === null) delete n.google;
+        if (email === null) delete n.email;
         return n;
       })!;
       console.error(`[hn] updated:`);
